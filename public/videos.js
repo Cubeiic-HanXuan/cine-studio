@@ -33,7 +33,7 @@ function collectRecords() {
 // 把「单镜生成」队列和「分镜脚本」项目里的已完成视频回填进独立视频库
 function backfillLibrary() {
   try {
-    const tasks = JSON.parse(localStorage.getItem(TASKS_KEY) || "[]");
+    const tasks = CineStore.get("tasks");
     (Array.isArray(tasks) ? tasks : []).forEach((t) => {
       if (t && t.status === "completed" && t.url) {
         addToLibrary({
@@ -58,7 +58,7 @@ function backfillLibrary() {
   } catch {}
 
   try {
-    const projects = JSON.parse(localStorage.getItem(PROJECTS_KEY) || "[]");
+    const projects = CineStore.get("projects");
     (Array.isArray(projects) ? projects : []).forEach((p) => {
       (Array.isArray(p.shots) ? p.shots : []).forEach((s, i) => {
         if (s && s.task && s.task.status === "completed" && s.task.url) {
@@ -347,17 +347,17 @@ function applyLocalMapping(savedList) {
   } catch {}
 
   try {
-    const tasks = JSON.parse(localStorage.getItem(TASKS_KEY) || "[]");
+    const tasks = CineStore.get("tasks");
     let changed = false;
     (Array.isArray(tasks) ? tasks : []).forEach((t) => {
       const lu = (t.videoId && byId.get(t.videoId)) || byUrl.get(t.url);
       if (lu && t.localUrl !== lu) { t.localUrl = lu; changed = true; }
     });
-    if (changed) localStorage.setItem(TASKS_KEY, JSON.stringify(tasks));
+    if (changed) CineStore.set("tasks", tasks);
   } catch {}
 
   try {
-    const projects = JSON.parse(localStorage.getItem(PROJECTS_KEY) || "[]");
+    const projects = CineStore.get("projects");
     let changed = false;
     (Array.isArray(projects) ? projects : []).forEach((p) => {
       (Array.isArray(p.shots) ? p.shots : []).forEach((s) => {
@@ -367,7 +367,7 @@ function applyLocalMapping(savedList) {
         }
       });
     });
-    if (changed) localStorage.setItem(PROJECTS_KEY, JSON.stringify(projects));
+    if (changed) CineStore.set("projects", projects);
   } catch {}
 }
 

@@ -58,8 +58,10 @@
     <nav class="views reveal" role="tablist" aria-label="视图切换">
       <button class="view-tab is-active" data-view="single" role="tab" aria-selected="true">单镜生成</button>
       <button class="view-tab" data-view="images" role="tab" aria-selected="false">图片生成</button>
+      <button class="view-tab" data-view="characters" role="tab" aria-selected="false">角色库</button>
       <button class="view-tab" data-view="storyboard" role="tab" aria-selected="false">分镜脚本</button>
       <button class="view-tab" data-view="videos" role="tab" aria-selected="false">已生成视频</button>
+      <button class="view-tab" data-view="production" role="tab" aria-selected="false">制作台 <span class="view-tab__new">NEW</span></button>
     </nav>
 
     <!-- ============================== 主体（单镜生成） ============================== -->
@@ -134,7 +136,7 @@
             <label class="field__label">分辨率</label>
             <div class="seg" id="sizeSeg" role="radiogroup">
               <button data-size="720P" class="is-active"><b>720P</b><small>¥0.15/秒</small></button>
-              <button data-size="960P"><b>960P</b><small>¥0.25/秒</small></button>
+              <button data-size="1080P"><b>1080P</b><small>¥0.25/秒</small></button>
               <button data-size="2K"><b>2K</b><small>¥0.35/秒</small></button>
             </div>
           </div>
@@ -289,6 +291,41 @@
       </section>
     </main>
 
+    <!-- ============================== 角色库 ============================== -->
+    <section class="characters" id="charactersView" hidden>
+      <div class="sb-toolbar reveal">
+        <div class="sb-toolbar__group">
+          <label class="sb-label" for="charSearch">搜索</label>
+          <input type="text" id="charSearch" class="sb-select char-search" placeholder="角色名 / 别名 / 描述" autocomplete="off" />
+          <span class="videos-count" id="charCount"></span>
+        </div>
+
+        <div class="sb-toolbar__group">
+          <label class="sb-label" for="charCap">每镜参考图上限</label>
+          <select id="charCap" class="sb-select">
+            <option value="1">1 张</option>
+            <option value="2">2 张</option>
+            <option value="3">3 张</option>
+            <option value="4">4 张</option>
+            <option value="5">5 张</option>
+          </select>
+        </div>
+
+        <div class="sb-toolbar__group sb-toolbar__group--right">
+          <button class="btn btn--ghost" id="charImportBible" type="button">从 shot-bible 导入</button>
+          <button class="btn btn--primary" id="charNew" type="button">＋ 新建角色</button>
+        </div>
+      </div>
+
+      <p class="char-tip reveal">
+        给角色配上定妆照后，分镜脚本会自动识别镜头里的角色、切换到
+        <b>参考生成</b> 模式，并在提示词的「人设」块里注入 <b>&lt;Picture N&gt;</b> 标签锁定长相。
+        没有定妆照的角色不占槽位，仍走纯文字人设。
+      </p>
+
+      <div class="char-list" id="charList"></div>
+    </section>
+
     <!-- ============================== 分镜脚本 ============================== -->
     <section class="storyboard" id="storyboardView" hidden>
       <div class="sb-toolbar reveal">
@@ -298,13 +335,14 @@
           <button class="btn btn--ghost" id="sbNewProject" type="button">新建</button>
           <button class="btn btn--ghost" id="sbRenameProject" type="button">重命名</button>
           <button class="btn btn--ghost" id="sbDeleteProject" type="button">删除</button>
+          <span class="videos-count" id="sbCastStat"></span>
         </div>
 
         <div class="sb-toolbar__group">
           <label class="sb-label" for="sbSize">分辨率</label>
           <select id="sbSize" class="sb-select">
             <option value="720P">720P</option>
-            <option value="960P">960P</option>
+            <option value="1080P">1080P</option>
             <option value="2K">2K</option>
           </select>
           <label class="sb-label" for="sbAspect">画幅</label>
@@ -358,6 +396,8 @@
       <div class="videos-list" id="videosList"></div>
     </section>
 
+    <section id="productionView" class="production" hidden aria-label="视频制作台"></section>
+
     <footer class="footer reveal">
       <span>CineStudio · 多厂商视频 & 图片生成工作台</span>
       <span>任务与结果持久化保存在本机服务器</span>
@@ -383,7 +423,7 @@
       <input type="text" id="baseUrl" placeholder="https://api.agnes-ai.cn/v1" />
 
       <label class="field__label" for="videoDir">视频存储目录（本地磁盘）</label>
-      <input type="text" id="videoDir" placeholder="留空默认保存到项目 videos/ 目录" />
+      <input type="text" id="videoDir" placeholder="留空默认 videos/；自定义目录须位于批准的数据根目录" />
       <p class="modal__note">生成完成的视频会自动下载保存到此目录，之后播放/下载都走本地文件，不再依赖会过期的远程地址。</p>
 
       <div class="modal__actions">

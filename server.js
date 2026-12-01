@@ -7,19 +7,20 @@
 // 运行：npm install && npm start  →  http://localhost:8787
 
 import express from "express";
-import multer from "multer";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
+import { installPlatform } from "./server/platform.js";
+import { resolvePublic } from "./server/network.js";
+import { CAPABILITIES } from "./server/providers.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = process.env.PORT || 8787;
-const DATA_DIR = path.join(__dirname, "data");
+const DATA_DIR = process.env.CINE_DATA_DIR || path.join(__dirname, "data");
 const CONFIG_FILE = path.join(DATA_DIR, "config.json");
-// 业务数据持久化：生成队列 / 分镜脚本 / 已生成视频库
-const STORE_FILE = path.join(DATA_DIR, "store.json");
+// 角色词条的一次性导入源
+const BIBLE_FILE = path.join(__dirname, "tools", "shot-bible.json");
 // 参考图本地落盘目录（图床 URL 会过期，二进制存这里才能永久保留）
 const ASSETS_DIR = path.join(DATA_DIR, "assets");
 
@@ -36,39 +37,114 @@ function readConfig() {
     const raw = fs.readFileSync(CONFIG_FILE, "utf8");
     return JSON.parse(raw);
   } catch {
+    if (fs.existsSync(CONFIG_FILE))
+      throw new Error("配置文件损坏，请恢复备份，原文件未改动");
     return {};
   }
 }
 
 function writeConfig(cfg) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
-  fs.writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2), "utf8");
+  const tmp = CONFIG_FILE + ".tmp";
+  fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2), {
+    encoding: "utf8",
+    mode: 0o600,
+  });
+  fs.renameSync(tmp, CONFIG_FILE);
 }
 
 // ---------------------------------------------------------------------------
-// 业务数据持久化（store.json）：生成队列 / 分镜脚本 / 已生成视频库
-// 浏览器只做展示缓存，真正的持久化在服务端磁盘。
+// 角色库（characters.json）
+//   分镜里靠角色名自动识别 → 取该角色的定妆照作参考图 → prompt 注入 <Picture N>。
+//   跨剧本共用一份：同一部 80 集短剧里，陈默从头到尾都得是同一张脸。
 // ---------------------------------------------------------------------------
-function emptyStore() {
-  return { tasks: [], projects: [], library: [], images: [] };
+const DEFAULT_MAX_REFS = 4; // 每个镜头最多带几张角色参考图（Agnes 前 5 张免费，flash 硬上限 5）
+
+function readCharacters() {
+  return {
+    characters: platform.store
+      .list("characters")
+      .map((r) => ({ ...r.value, _version: r.version })),
+    maxRefsPerShot: clampMaxRefs(platform.store.meta("maxRefsPerShot")),
+  };
+}
+function writeCharacters(data) {
+  platform.store.transaction(() => {
+    const ids = new Set(data.characters.map((c) => c.id));
+    for (const old of platform.store.list("characters"))
+      if (!ids.has(old.id))
+        platform.store.remove("characters", old.id, old.version);
+    for (const c of data.characters) {
+      const { _version, ...value } = c;
+      const old = platform.store.get("characters", c.id);
+      if (old && JSON.stringify(old.value) === JSON.stringify(value)) continue;
+      platform.store.put(
+        "characters",
+        c.id,
+        value,
+        _version ?? (old?.version || 0),
+      );
+    }
+    platform.store.meta("maxRefsPerShot", data.maxRefsPerShot);
+  });
 }
 
-function readStore() {
-  try {
-    const raw = fs.readFileSync(STORE_FILE, "utf8");
-    const data = JSON.parse(raw);
-    return { ...emptyStore(), ...data };
-  } catch {
-    return emptyStore();
+function clampMaxRefs(n) {
+  const v = Math.round(Number(n));
+  return Number.isFinite(v) ? Math.min(5, Math.max(1, v)) : DEFAULT_MAX_REFS;
+}
+
+// 参考图清洗：主图有且只有一张，没标就把第一张当主图
+function normalizeRefs(input) {
+  const refs = (Array.isArray(input) ? input : [])
+    .filter(
+      (r) => r && typeof r.url === "string" && /^(https?:\/\/|\/)/.test(r.url),
+    )
+    .map((r) => ({
+      id: String(r.id || crypto.randomUUID().slice(0, 8)),
+      url: r.url,
+      localUrl:
+        typeof r.localUrl === "string" && r.localUrl ? r.localUrl : null,
+      assetId: typeof r.assetId === "string" ? r.assetId : null,
+      expiresAt: Number(r.expiresAt) || null,
+      name: typeof r.name === "string" ? r.name : "",
+      primary: !!r.primary,
+    }));
+  let seen = false;
+  for (const r of refs) {
+    if (!r.primary) continue;
+    if (seen) r.primary = false;
+    else seen = true;
   }
+  if (refs.length && !seen) refs[0].primary = true;
+  return refs;
 }
 
-// 原子写：先写临时文件再 rename，避免中途断电/崩溃损坏数据
-function writeStore(store) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  const tmp = STORE_FILE + ".tmp";
-  fs.writeFileSync(tmp, JSON.stringify(store), "utf8");
-  fs.renameSync(tmp, STORE_FILE);
+function normalizeCharacter(input, existing) {
+  const now = Date.now();
+  return {
+    id: String(
+      input.id || existing?.id || "c_" + crypto.randomUUID().slice(0, 8),
+    ),
+    _version: input._version ?? existing?._version ?? 0,
+    variants: Array.isArray(input.variants)
+      ? input.variants.slice(0, 30)
+      : existing?.variants || [],
+    voice:
+      typeof input.voice === "string" ? input.voice : existing?.voice || "",
+    name: String(input.name ?? existing?.name ?? "").trim(),
+    aliases: Array.isArray(input.aliases)
+      ? [...new Set(input.aliases.map((a) => String(a).trim()).filter(Boolean))]
+      : existing?.aliases || [],
+    desc: typeof input.desc === "string" ? input.desc : existing?.desc || "",
+    refs:
+      input.refs === undefined
+        ? existing?.refs || []
+        : normalizeRefs(input.refs),
+    order: Number.isFinite(input.order) ? input.order : (existing?.order ?? 0),
+    createdAt: existing?.createdAt || now,
+    updatedAt: now,
+  };
 }
 
 function getApiKey() {
@@ -97,43 +173,122 @@ function maskKey(key) {
 
 // 视频本地存储目录：默认项目内 videos/，可在「设置」里改，或用环境变量 VIDEO_DIR
 function getVideoDir() {
-  return process.env.VIDEO_DIR || readConfig().videoDir || path.join(__dirname, "videos");
+  if (process.env.VIDEO_DIR) return path.resolve(process.env.VIDEO_DIR);
+  const root = path.resolve(
+    process.env.CINE_MEDIA_ROOT || path.join(__dirname, "videos"),
+  );
+  const selected = path.resolve(readConfig().videoDir || root);
+  if (selected !== root && !selected.startsWith(root + path.sep))
+    throw new Error(
+      "视频目录超出批准的数据根目录，请设置 CINE_MEDIA_ROOT 或 VIDEO_DIR 后启动",
+    );
+  return selected;
 }
 
 // 图片本地存储目录：默认项目内 images/，可用环境变量 IMAGE_DIR 覆盖
 function getImageDir() {
-  return process.env.IMAGE_DIR || readConfig().imageDir || path.join(__dirname, "images");
+  return (
+    process.env.IMAGE_DIR ||
+    readConfig().imageDir ||
+    path.join(__dirname, "images")
+  );
 }
 
 // ---------------------------------------------------------------------------
 // Express 应用
 // ---------------------------------------------------------------------------
 const app = express();
-app.use(express.json({ limit: "2mb" }));
+if (process.env.CINE_TRUST_PROXY === "loopback")
+  app.set("trust proxy", "loopback");
+app.use(express.json({ limit: "4mb" }));
+const platform = installPlatform(app, {
+  dataDir: DATA_DIR,
+  root: __dirname,
+  port: PORT,
+  getConfig: () => ({
+    ...readConfig(),
+    apiKey: getApiKey(),
+    baseUrl: getBaseUrl(),
+    model: getModel(),
+    speechKey: process.env.AZURE_SPEECH_KEY || readConfig().speechKey,
+    speechRegion: process.env.AZURE_SPEECH_REGION || readConfig().speechRegion,
+  }),
+  getStoredConfig: readConfig,
+  writeConfig,
+  getVideoDir,
+  getImageDir,
+  publish: async (asset) => {
+    const base = readConfig().publicAssetBase;
+    if (base)
+      return {
+        url: base + asset.localUrl,
+        expiresAt: Date.now() + 86400 * 1000,
+      };
+    const buffer = fs.readFileSync(asset.filePath);
+    const url = await pushToImageHosts({
+      buffer,
+      originalname: path.basename(asset.filePath),
+      mimetype:
+        asset.kind === "image"
+          ? "image/" + (asset.codec === "mjpeg" ? "jpeg" : asset.codec)
+          : "application/octet-stream",
+    });
+    // 公共临时托管只用于兼容；提交前重新发布可续期。
+    return {
+      url,
+      expiresAt: Date.now() + (url.includes("litter") ? 70 : 2) * 3600000,
+    };
+  },
+});
 app.use(express.static(path.join(__dirname, "public")));
 
 // 本地视频库：把存储目录以 /videos 暴露给浏览器播放/预览
 app.use("/videos", (req, res, next) => {
-  express.static(getVideoDir())(req, res, next);
+  try {
+    const url = "/videos" + req.path;
+    if (fs.existsSync(platform.media.localPath(url)))
+      return express.static(getVideoDir())(req, res, next);
+    next();
+  } catch {
+    res.status(404).end();
+  }
 });
 
 // 生成的图片落盘目录，以 /images 暴露给浏览器预览/下载
 app.use("/images", (req, res, next) => {
-  express.static(getImageDir())(req, res, next);
+  try {
+    const url = "/images" + req.path;
+    if (fs.existsSync(platform.media.localPath(url)))
+      return express.static(getImageDir())(req, res, next);
+    next();
+  } catch {
+    res.status(404).end();
+  }
 });
 
 // 参考图本地库：上传时落盘到 data/assets/，以 /assets 暴露（图床过期也不丢）
-app.use("/assets", express.static(ASSETS_DIR));
-
-// 上传：内存接收，最大 500MB
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 500 * 1024 * 1024 },
+app.use("/assets", (req, res, next) => {
+  try {
+    const url = "/assets" + req.path;
+    if (
+      !/\.(?:png|jpe?g|webp|gif|mp3|wav|m4a|ogg|flac|mp4|webm|srt)$/i.test(
+        req.path,
+      )
+    )
+      return res.status(404).end();
+    if (fs.existsSync(platform.media.localPath(url)))
+      return express.static(ASSETS_DIR)(req, res, next);
+    next();
+  } catch {
+    res.status(404).end();
+  }
 });
+
+// 上传由 platform.js 使用磁盘临时文件接收并校验。
 
 // ---------------------------------------------------------------------------
 // 上传转存：多个公共图床依次尝试，第一个成功即返回
-//   优先 uguu.se（永久）→ litterbox（catbox 临时存储子域，最长 72h）
+//   优先 uguu.se（临时，当前约 3 小时）→ litterbox（catbox 临时存储子域，最长 72h）
 //   → catbox.moe / 0x0.st（部分网络环境下可用，作兜底）
 // ---------------------------------------------------------------------------
 const UA =
@@ -143,13 +298,21 @@ const UA =
 function safeName(name) {
   const clean = String(name || "file");
   const dot = clean.lastIndexOf(".");
-  const base = (dot > 0 ? clean.slice(0, dot) : clean).replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32) || "file";
-  const ext = (dot > 0 ? clean.slice(dot + 1) : "").replace(/[^a-zA-Z0-9]/g, "").slice(0, 8) || "bin";
+  const base =
+    (dot > 0 ? clean.slice(0, dot) : clean)
+      .replace(/[^a-zA-Z0-9_-]/g, "")
+      .slice(0, 32) || "file";
+  const ext =
+    (dot > 0 ? clean.slice(dot + 1) : "")
+      .replace(/[^a-zA-Z0-9]/g, "")
+      .slice(0, 8) || "bin";
   return `${base}.${ext}`;
 }
 
 function fileBlob(file) {
-  return new Blob([file.buffer], { type: file.mimetype || "application/octet-stream" });
+  return new Blob([file.buffer], {
+    type: file.mimetype || "application/octet-stream",
+  });
 }
 
 async function uploadToUguu(file) {
@@ -159,6 +322,8 @@ async function uploadToUguu(file) {
     method: "POST",
     headers: { "User-Agent": UA },
     body: form,
+    signal: AbortSignal.timeout(20000),
+    redirect: "error",
   });
   const data = await res.json().catch(() => ({}));
   const url = data?.files?.[0]?.url;
@@ -173,11 +338,16 @@ async function uploadToLitterbox(file) {
   form.append("reqtype", "fileupload");
   form.append("time", "72h");
   form.append("fileToUpload", fileBlob(file), safeName(file.originalname));
-  const res = await fetch("https://litterbox.catbox.moe/resources/internals/api.php", {
-    method: "POST",
-    headers: { "User-Agent": UA },
-    body: form,
-  });
+  const res = await fetch(
+    "https://litterbox.catbox.moe/resources/internals/api.php",
+    {
+      method: "POST",
+      headers: { "User-Agent": UA },
+      body: form,
+      signal: AbortSignal.timeout(20000),
+      redirect: "error",
+    },
+  );
   const text = (await res.text()).trim();
   if (!res.ok || !/^https?:\/\//.test(text)) {
     throw new Error(`litterbox 上传失败: ${text.slice(0, 120)}`);
@@ -193,6 +363,8 @@ async function uploadToCatbox(file) {
     method: "POST",
     headers: { "User-Agent": UA },
     body: form,
+    signal: AbortSignal.timeout(20000),
+    redirect: "error",
   });
   const text = (await res.text()).trim();
   if (!res.ok || !/^https?:\/\//.test(text)) {
@@ -208,6 +380,8 @@ async function uploadToZeroX(file) {
     method: "POST",
     headers: { "User-Agent": UA },
     body: form,
+    signal: AbortSignal.timeout(20000),
+    redirect: "error",
   });
   const text = (await res.text()).trim();
   if (!res.ok || !/^https?:\/\//.test(text)) {
@@ -216,42 +390,25 @@ async function uploadToZeroX(file) {
   return text;
 }
 
-app.post("/api/upload", upload.single("file"), async (req, res) => {
-  if (!req.file) {
-    return res.status(400).json({ error: "未收到文件" });
-  }
-
-  // 参考图先落盘到本地（图床 URL 会过期，本地文件才能永久保留用于展示）
-  let localUrl = null;
-  try {
-    fs.mkdirSync(ASSETS_DIR, { recursive: true });
-    const ext = path.extname(safeName(req.file.originalname)) || ".bin";
-    const filename = crypto.randomUUID() + ext;
-    fs.writeFileSync(path.join(ASSETS_DIR, filename), req.file.buffer);
-    localUrl = "/assets/" + filename;
-  } catch (err) {
-    console.error("[upload local]", err.message);
-  }
-
-  const providers = [uploadToUguu, uploadToLitterbox, uploadToCatbox, uploadToZeroX];
+// 依次尝试各图床，第一个成功即返回公开 URL；全失败则抛出最后一个错误
+async function pushToImageHosts(file) {
+  const providers = [
+    uploadToUguu,
+    uploadToLitterbox,
+    uploadToCatbox,
+    uploadToZeroX,
+  ];
+  let lastErr = null;
   for (const fn of providers) {
     try {
-      const url = await fn(req.file);
-      return res.json({
-        url,
-        localUrl,
-        name: req.file.originalname,
-        type: req.file.mimetype,
-        size: req.file.size,
-      });
+      return await fn(file);
     } catch (err) {
+      lastErr = err;
       console.error("[upload]", err.message);
     }
   }
-  res.status(502).json({
-    error: "上传转存失败：所有公共图床当前均不可用，可稍后重试，或在「图片链接」输入框粘贴一张已公开可访问的 URL。",
-  });
-});
+  throw lastErr || new Error("所有图床均不可用");
+}
 
 // ---------------------------------------------------------------------------
 // 设置
@@ -268,26 +425,52 @@ app.get("/api/settings", (_req, res) => {
   });
 });
 
-app.post("/api/settings", (req, res) => {
-  const cfg = readConfig();
-  if (typeof req.body.apiKey === "string" && req.body.apiKey.trim()) {
-    cfg.apiKey = req.body.apiKey.trim();
+app.post("/api/settings", async (req, res, next) => {
+  try {
+    const cfg = readConfig();
+    if (typeof req.body.apiKey === "string" && req.body.apiKey.trim()) {
+      cfg.apiKey = req.body.apiKey.trim();
+    }
+    if (typeof req.body.baseUrl === "string" && req.body.baseUrl.trim()) {
+      if (
+        process.env.NODE_ENV !== "test" &&
+        new URL(req.body.baseUrl).protocol !== "https:"
+      )
+        throw Object.assign(new Error("生成服务连接必须使用 HTTPS"), {
+          status: 400,
+        });
+      await resolvePublic(req.body.baseUrl, {
+        allowPrivate:
+          process.env.NODE_ENV === "test" &&
+          process.env.CINE_TEST_ALLOW_PRIVATE === "1",
+      });
+      cfg.baseUrl = req.body.baseUrl.replace(/\/+$/, "");
+    }
+    if (typeof req.body.model === "string") {
+      const m = req.body.model.trim();
+      if (m) cfg.model = m;
+      else delete cfg.model; // 留空恢复默认模型
+    }
+    if (typeof req.body.videoDir === "string") {
+      const d = req.body.videoDir.trim();
+      if (d) {
+        const root = path.resolve(
+          process.env.CINE_MEDIA_ROOT || path.join(__dirname, "videos"),
+        );
+        const target = path.resolve(d);
+        if (target !== root && !target.startsWith(root + path.sep))
+          throw Object.assign(
+            new Error("视频目录必须在批准的数据根目录内：" + root),
+            { status: 400 },
+          );
+        cfg.videoDir = target;
+      } else delete cfg.videoDir; // 留空恢复默认
+    }
+    writeConfig(cfg);
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
   }
-  if (typeof req.body.baseUrl === "string" && req.body.baseUrl.trim()) {
-    cfg.baseUrl = req.body.baseUrl.replace(/\/+$/, "");
-  }
-  if (typeof req.body.model === "string") {
-    const m = req.body.model.trim();
-    if (m) cfg.model = m;
-    else delete cfg.model; // 留空恢复默认模型
-  }
-  if (typeof req.body.videoDir === "string") {
-    const d = req.body.videoDir.trim();
-    if (d) cfg.videoDir = d.replace(/\/+$/, "");
-    else delete cfg.videoDir; // 留空恢复默认
-  }
-  writeConfig(cfg);
-  res.json({ ok: true });
 });
 
 app.post("/api/settings/clear", (_req, res) => {
@@ -298,563 +481,162 @@ app.post("/api/settings/clear", (_req, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// 业务数据持久化：生成队列 / 分镜脚本 / 已生成视频库
-//   GET  /api/state  → { exists, tasks, projects, library }（exists 用于一次性迁移判断）
-//   POST /api/state  → body { tasks?, projects?, library? }，只替换传入的键
+// 角色库接口
+//   POST 是「按 id 单条 upsert」而不是整表覆盖 —— 多开标签页时不会互相踩掉。
 // ---------------------------------------------------------------------------
-app.get("/api/state", (_req, res) => {
-  res.json({ exists: fs.existsSync(STORE_FILE), ...readStore() });
+app.get("/api/characters", (_req, res) => {
+  res.json(readCharacters());
 });
 
-app.post("/api/state", (req, res) => {
-  const body = req.body || {};
-  const store = readStore();
-  for (const key of ["tasks", "projects", "library", "images"]) {
-    if (Array.isArray(body[key])) store[key] = body[key];
+app.post("/api/characters", (req, res) => {
+  const input = req.body || {};
+  if (!String(input.name || "").trim() && !input.id) {
+    return res.status(400).json({ error: "角色名不能为空" });
+  }
+  const data = readCharacters();
+  const i = data.characters.findIndex((c) => c.id === input.id);
+  if (i >= 0 && !Number.isInteger(input._version))
+    return res.status(409).json({ error: "缺少角色版本，请刷新角色库后修改" });
+  const merged = normalizeCharacter(input, i >= 0 ? data.characters[i] : null);
+  if (!merged.name) return res.status(400).json({ error: "角色名不能为空" });
+
+  // 重名会让自动识别无法区分该用谁的定妆照，直接拒绝
+  const clash = data.characters.some(
+    (c) => c.id !== merged.id && c.name === merged.name,
+  );
+  if (clash)
+    return res.status(409).json({ error: `已存在同名角色「${merged.name}」` });
+
+  if (i >= 0) data.characters[i] = merged;
+  else {
+    merged.order = data.characters.length;
+    data.characters.push(merged);
   }
   try {
-    writeStore(store);
+    writeCharacters(data);
+    res.json({
+      ok: true,
+      character: {
+        ...merged,
+        _version: platform.store.get("characters", merged.id).version,
+      },
+    });
+  } catch (err) {
+    console.error("[characters]", err.message);
+    res.status(err.status || 500).json({ error: "保存失败：" + err.message });
+  }
+});
+
+app.delete("/api/characters/:id", (req, res) => {
+  const data = readCharacters();
+  const before = data.characters.length;
+  data.characters = data.characters.filter((c) => c.id !== req.params.id);
+  if (data.characters.length === before) {
+    return res.status(404).json({ error: "角色不存在" });
+  }
+  try {
+    writeCharacters(data);
     res.json({ ok: true });
   } catch (err) {
-    console.error("[state]", err.message);
-    res.status(500).json({ error: "保存失败：" + err.message });
+    console.error("[characters delete]", err.message);
+    res.status(500).json({ error: "删除失败：" + err.message });
   }
 });
 
-// ---------------------------------------------------------------------------
-// 可选模型列表（供前端下拉切换）：优先拉取上游 /models，失败则回退当前模型
-// ---------------------------------------------------------------------------
-app.get("/api/models", async (_req, res) => {
-  const fallback = [...new Set([getModel(), DEFAULT_MODEL])];
+app.post("/api/characters/settings", (req, res) => {
+  const data = readCharacters();
+  data.maxRefsPerShot = clampMaxRefs(req.body?.maxRefsPerShot);
   try {
-    const upstream = await fetch(`${getBaseUrl()}/models`, {
-      headers: { Authorization: `Bearer ${getApiKey()}` },
-    });
-    const data = await upstream.json().catch(() => null);
-    let ids = [];
-    if (Array.isArray(data?.data)) {
-      ids = data.data.map((m) => (typeof m === "string" ? m : m?.id)).filter((x) => typeof x === "string" && x);
-    } else if (Array.isArray(data?.models)) {
-      ids = data.models.map((m) => (typeof m === "string" ? m : m?.id)).filter((x) => typeof x === "string" && x);
-    }
-    // 上游若混有大量非视频模型，优先只保留名称带 video 的；筛不出再全部返回
-    const videoIds = ids.filter((id) => /video/i.test(id));
-    const models = videoIds.length ? videoIds : ids;
-    if (upstream.ok && models.length) {
-      return res.json({ models: [...new Set([...models, ...fallback])], source: "upstream" });
-    }
+    writeCharacters(data);
+    res.json({ ok: true, maxRefsPerShot: data.maxRefsPerShot });
   } catch (err) {
-    console.error("[models]", err.message);
+    res.status(err.status || 500).json({ error: "保存失败：" + err.message });
   }
-  res.json({ models: fallback, source: "fallback" });
 });
 
-// ---------------------------------------------------------------------------
-// 创建视频任务（代理）
-// ---------------------------------------------------------------------------
-app.post("/api/videos", async (req, res) => {
-  const key = getApiKey();
-  if (!key) {
-    return res.status(401).json({ error: "尚未配置 API Key，请先点击右上角「设置」填入。" });
-  }
-
-  // 模型：优先用前端本次请求指定的（支持动态切换），否则用服务器配置的模型
-  const requested = typeof req.body?.model === "string" ? req.body.model.trim() : "";
-  const body = { ...req.body, model: requested || getModel() };
-  if (body.n == null) body.n = 1;
-
-  const url = `${getBaseUrl()}/videos`;
+// 从 tools/shot-bible.json 一次性导入角色词条（只带名字与外貌描述，定妆照另配）
+app.post("/api/characters/import-bible", (_req, res) => {
+  let bible;
   try {
-    const upstream = await fetch(url, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${key}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(body),
-    });
-    const data = await upstream.json().catch(() => ({}));
-    if (!upstream.ok) {
-      return res.status(upstream.status).json({
-        error: data?.error?.message || data?.message || `创建失败（HTTP ${upstream.status}）`,
-        detail: data,
-      });
-    }
-    res.json(data);
+    bible = JSON.parse(fs.readFileSync(BIBLE_FILE, "utf8"));
   } catch (err) {
-    console.error("[create]", err);
-    res.status(502).json({ error: "无法连接 Agnes API：" + err.message });
+    return res
+      .status(404)
+      .json({ error: "读不到 tools/shot-bible.json：" + err.message });
   }
-});
-
-// ---------------------------------------------------------------------------
-// 查询任务进度（代理）
-// ---------------------------------------------------------------------------
-app.get("/api/status", async (req, res) => {
-  const key = getApiKey();
-  if (!key) {
-    return res.status(401).json({ error: "尚未配置 API Key" });
-  }
-  const videoId = req.query.video_id;
-  if (!videoId) {
-    return res.status(400).json({ error: "缺少 video_id" });
-  }
-  // 模型：优先用任务创建时的模型（前端随查询带上），切换模型不影响旧任务的进度查询
-  const model = String(req.query.model_name || req.query.model || "").trim() || getModel();
-  const params = new URLSearchParams({ video_id: videoId, model_name: model });
-  const url = `${getQueryOrigin()}/agnesapi?${params.toString()}`;
-  try {
-    const upstream = await fetch(url, {
-      headers: { Authorization: `Bearer ${key}` },
-    });
-    const data = await upstream.json().catch(() => ({}));
-    if (!upstream.ok) {
-      return res.status(upstream.status).json({
-        error: data?.error?.message || data?.message || `查询失败（HTTP ${upstream.status}）`,
-        status: "error",
-      });
-    }
-    res.json(data);
-  } catch (err) {
-    console.error("[status]", err);
-    res.status(502).json({ error: "查询失败：" + err.message, status: "error" });
-  }
-});
-
-// ---------------------------------------------------------------------------
-// 图片生成（代理，同步接口）
-//   Agnes 图片接口与视频不同：POST /v1/images/generations 同步返回结果，
-//   没有任务 id、无需轮询。文档要求 response_format 与参考图 image 数组
-//   必须放在 extra_body 内（放顶层会报错），这个坑封装在服务端，
-//   前端只发扁平的 { prompt, size, model?, images? }。
-// ---------------------------------------------------------------------------
-app.post("/api/images", async (req, res) => {
-  const key = getApiKey();
-  if (!key) {
-    return res.status(401).json({ error: "尚未配置 API Key，请先点击右上角「设置」填入。" });
+  const entries = bible?.characters;
+  if (!entries || typeof entries !== "object") {
+    return res
+      .status(400)
+      .json({ error: "shot-bible.json 里没有 characters 字段" });
   }
 
-  const prompt = typeof req.body?.prompt === "string" ? req.body.prompt.trim() : "";
-  if (!prompt) {
-    return res.status(400).json({ error: "缺少 prompt" });
-  }
-  const size = typeof req.body?.size === "string" && req.body.size.trim() ? req.body.size.trim() : "1024x1024";
-  const requested = typeof req.body?.model === "string" ? req.body.model.trim() : "";
-  const images = Array.isArray(req.body?.images)
-    ? req.body.images.filter((u) => typeof u === "string" && /^(https?:\/\/|data:image\/)/.test(u))
-    : [];
-
-  const body = {
-    model: requested || DEFAULT_IMAGE_MODEL,
-    prompt,
-    size,
-    extra_body: {
-      response_format: "url",
-      ...(images.length ? { image: images } : {}),
-    },
-  };
-
-  const url = `${getBaseUrl()}/images/generations`;
-  try {
-    // 同步接口，生成可能耗时数秒到数十秒：放宽上游响应超时（文档建议 60s-360s）
-    const upstream = await fetch(url, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${key}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(300_000),
-    });
-    const data = await upstream.json().catch(() => ({}));
-    if (!upstream.ok) {
-      return res.status(upstream.status).json({
-        error: data?.error?.message || data?.message || `生成失败（HTTP ${upstream.status}）`,
-        detail: data,
-      });
-    }
-    res.json(data);
-  } catch (err) {
-    console.error("[images]", err);
-    res.status(502).json({ error: "无法连接 Agnes API：" + err.message });
-  }
-});
-
-// 生成的图片落盘到本地 images/ 目录（远程 URL 会过期，本地文件才能永久保留）
-function guessImageExt(url) {
-  try {
-    const p = new URL(url).pathname;
-    const ext = (p.split(".").pop() || "").toLowerCase().replace(/[^a-z0-9]/g, "");
-    if (["png", "jpg", "jpeg", "webp", "gif"].includes(ext)) return "." + ext;
-  } catch {}
-  return ".png";
-}
-
-app.post("/api/images/archive", async (req, res) => {
-  const url = typeof req.body?.url === "string" ? req.body.url : "";
-  if (!/^https?:\/\//.test(url)) {
-    return res.status(400).json({ error: "缺少有效的图片 url" });
-  }
-  // 与 /api/download 一致的 SSRF 防护：仅允许公网地址
-  let parsed;
-  try {
-    parsed = new URL(url);
-  } catch {
-    return res.status(400).json({ error: "无效 URL" });
-  }
-  if (isPrivateHost(parsed.hostname)) {
-    return res.status(400).json({ error: "仅支持公网 http(s) 地址" });
-  }
-
-  try {
-    const upstream = await fetch(url, {
-      headers: { "User-Agent": UA, Accept: "image/*,*/*" },
-      redirect: "follow",
-    });
-    if (!upstream.ok || !upstream.body) {
-      return res.status(502).json({ error: `下载失败（HTTP ${upstream.status}）` });
-    }
-    const baseDir = getImageDir();
-    fs.mkdirSync(baseDir, { recursive: true });
-    const suffix = String(req.body?.id || "").replace(/[^a-zA-Z0-9]/g, "").slice(-6) || Date.now().toString(36);
-    const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
-    const filename = `${stamp}_${suffix}${guessImageExt(url)}`;
-    const filePath = path.join(baseDir, filename);
-    await new Promise((resolve, reject) => {
-      const out = fs.createWriteStream(filePath);
-      Readable.fromWeb(upstream.body).pipe(out);
-      out.on("finish", resolve);
-      out.on("error", reject);
-    });
-    res.json({ ok: true, localUrl: "/images/" + filename, file: filename });
-  } catch (err) {
-    console.error("[images archive]", err);
-    res.status(502).json({ error: "落盘失败：" + err.message });
-  }
-});
-
-// ---------------------------------------------------------------------------
-// 下载视频（代理流式转发，避免跨域下载被浏览器拦截；仅允许公网地址）
-// ---------------------------------------------------------------------------
-function isPrivateHost(hostname) {
-  const h = String(hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
-  if (!h || h === "localhost" || h === "::1") return true;
-  if (/^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^169\.254\./.test(h)) return true;
-  if (/^172\.(1[6-9]|2\d|3[01])\./.test(h)) return true;
-  if (/^0\./.test(h)) return true;
-  return false;
-}
-
-app.get("/api/download", async (req, res) => {
-  const url = req.query.url;
-  if (!url || typeof url !== "string") {
-    return res.status(400).json({ error: "缺少 url" });
-  }
-  let parsed;
-  try {
-    parsed = new URL(url);
-  } catch {
-    return res.status(400).json({ error: "无效 URL" });
-  }
-  if (!/^https?:$/.test(parsed.protocol) || isPrivateHost(parsed.hostname)) {
-    return res.status(400).json({ error: "仅支持公网 http(s) 地址" });
-  }
-  try {
-    const upstream = await fetch(url, {
-      headers: { "User-Agent": UA, Accept: "*/*" },
-      redirect: "follow",
-    });
-    if (!upstream.ok || !upstream.body) {
-      return res.status(502).json({ error: `下载失败（HTTP ${upstream.status}）` });
-    }
-    const ext = (parsed.pathname.split(".").pop() || "mp4").replace(/[^a-zA-Z0-9]/g, "").slice(0, 8) || "mp4";
-    const filename = (req.query.kind === "image" ? "agnes-image" : "agnes-video") + `.${ext}`;
-    res.setHeader("Content-Type", upstream.headers.get("content-type") || "application/octet-stream");
-    res.setHeader("Content-Disposition", `attachment; filename="${filename}"; filename*=UTF-8''${filename}`);
-    const len = upstream.headers.get("content-length");
-    if (len) res.setHeader("Content-Length", len);
-    Readable.fromWeb(upstream.body).pipe(res);
-  } catch (err) {
-    console.error("[download]", err);
-    if (!res.headersSent) res.status(502).json({ error: "下载失败：" + err.message });
-    else res.end();
-  }
-});
-
-// ---------------------------------------------------------------------------
-// 导出：一键下载全部视频到本地磁盘，并按剧本分组 + 生成清单 CSV
-// ---------------------------------------------------------------------------
-function safePathName(name) {
-  const s = String(name || "")
-    .replace(/[\\/:*?"<>|\n\r\t]+/g, "-")
-    .replace(/\s+/g, "-")
-    .trim();
-  return s.slice(0, 60) || "未命名";
-}
-
-function guessVideoExt(url) {
-  try {
-    const p = new URL(url).pathname;
-    const ext = (p.split(".").pop() || "").toLowerCase().replace(/[^a-z0-9]/g, "");
-    if (["mp4", "webm", "mov", "m4v", "mkv"].includes(ext)) return "." + ext;
-  } catch {}
-  return ".mp4";
-}
-
-function csvCell(v) {
-  const s = v == null ? "" : String(v);
-  return '"' + s.replace(/"/g, '""') + '"';
-}
-
-app.post("/api/archive", async (req, res) => {
-  const records = req.body?.records;
-  if (!Array.isArray(records) || !records.length) {
-    return res.status(400).json({ error: "没有可下载的视频记录" });
-  }
-  const baseDir = getVideoDir();
-  fs.mkdirSync(baseDir, { recursive: true });
-  const saved = [];
-  const manifest = [];
+  const data = readCharacters();
+  const taken = new Set(data.characters.map((c) => c.name));
+  let added = 0;
   let skipped = 0;
-
-  for (const r of records) {
-    const url = typeof r.url === "string" ? r.url : "";
-    const videoId = String(r.videoId || r.id || "");
-    if (!/^https?:\/\//.test(url)) { skipped++; continue; }
-    try {
-      const upstream = await fetch(url, {
-        headers: { "User-Agent": UA, Accept: "*/*" },
-        redirect: "follow",
-      });
-      if (!upstream.ok || !upstream.body) { skipped++; continue; }
-
-      const group = safePathName(r.group || "未分组");
-      const shotNo = r.shotNo ? String(r.shotNo).padStart(2, "0") : "00";
-      const label = safePathName(r.scene || r.prompt || "video").slice(0, 24);
-      const vid = videoId.slice(-6) || Date.now().toString(36);
-      const dir = path.join(baseDir, group);
-      fs.mkdirSync(dir, { recursive: true });
-      const filename = `${shotNo}_${label}_${vid}${guessVideoExt(url)}`;
-      const filePath = path.join(dir, filename);
-
-      await new Promise((resolve, reject) => {
-        const out = fs.createWriteStream(filePath);
-        Readable.fromWeb(upstream.body).pipe(out);
-        out.on("finish", resolve);
-        out.on("error", reject);
-      });
-
-      const bytes = fs.statSync(filePath).size;
-      const rel = path.relative(baseDir, filePath).split(path.sep).join("/");
-      const item = { videoId, url, localUrl: "/videos/" + rel, file: rel, bytes };
-      saved.push(item);
-      manifest.push({ ...r, file: rel, bytes });
-    } catch (err) {
-      console.error("[archive]", err.message);
+  for (const [name, spec] of Object.entries(entries)) {
+    if (taken.has(name)) {
       skipped++;
+      continue;
     }
-  }
-
-  // 合并进已有清单（按「文件」upsert），避免每次归档覆盖掉历史记录
-  const merged = new Map();
-  for (const e of readManifestCsv(baseDir)) merged.set(e.file, e);
-  for (const m of manifest) {
-    merged.set(m.file, {
-      group: m.group,
-      shotNo: m.shotNo,
-      scene: m.scene || "",
-      prompt: m.prompt || "",
-      seconds: m.seconds ?? "",
-      size: m.size || "",
-      ratio: m.ratio || "",
-      file: m.file,
-      url: m.url || "",
-      thumb: m.thumb || "",
-      time: m.createdAt ? new Date(m.createdAt).toLocaleString("zh-CN") : "",
-    });
-  }
-
-  const header = ["剧本", "镜头号", "场景", "提示词", "时长(秒)", "分辨率", "画幅", "生成时间", "文件", "原地址", "参考图片"];
-  const lines = [header.map(csvCell).join(",")];
-  for (const m of merged.values()) {
-    lines.push(
-      [
-        csvCell(m.group),
-        csvCell(m.shotNo ?? ""),
-        csvCell(m.scene || ""),
-        csvCell(m.prompt || ""),
-        csvCell(m.seconds ?? ""),
-        csvCell(m.size || ""),
-        csvCell(m.ratio || ""),
-        csvCell(m.time || ""),
-        csvCell(m.file),
-        csvCell(m.url || ""),
-        csvCell(m.thumb || ""),
-      ].join(",")
+    // base 是通用外貌；phases 按集数区间覆盖，这里只取 base 当定妆照的描述种子
+    const desc = String(spec?.base || spec?.modern || "").trim();
+    data.characters.push(
+      normalizeCharacter(
+        {
+          name,
+          desc,
+          refs: [],
+          variants: (Array.isArray(spec?.phases) ? spec.phases : []).map(
+            ([from, to, text], index) => ({
+              id: "phase_" + index,
+              name: `第 ${from}–${to} 集`,
+              desc: String(text),
+              episodeFrom: from,
+              episodeTo: to,
+              refs: [],
+            }),
+          ),
+          order: data.characters.length,
+        },
+        null,
+      ),
     );
+    taken.add(name);
+    added++;
   }
   try {
-    fs.writeFileSync(path.join(baseDir, "清单.csv"), "\ufeff" + lines.join("\r\n"), "utf8");
-  } catch (e) {
-    console.error("[archive csv]", e.message);
+    writeCharacters(data);
+    res.json({ ok: true, added, skipped, total: data.characters.length });
+  } catch (err) {
+    console.error("[characters import]", err.message);
+    res.status(500).json({ error: "导入失败：" + err.message });
   }
-
-  res.json({ ok: true, saved, skipped, total: records.length, dir: baseDir });
 });
 
-// ---------------------------------------------------------------------------
-// 扫描本地存储目录，返回磁盘上已有的视频（用于恢复：即使浏览器数据被清，
-// 已下载到磁盘的视频也能在「已生成视频」里找回来）。优先读「清单.csv」拿完整元数据。
-// ---------------------------------------------------------------------------
-const VIDEO_EXTS = new Set([".mp4", ".webm", ".mov", ".m4v", ".mkv"]);
+// 模型切换仅列出已有能力适配器，避免把不兼容模型当成可直接替换的字符串。
+app.get("/api/models", (_req, res) =>
+  res.json({ models: Object.keys(CAPABILITIES), source: "validated-adapters" }),
+);
 
-function parseCsv(text) {
-  const rows = [];
-  let row = [];
-  let field = "";
-  let inQ = false;
-  const s = String(text || "").replace(/^\ufeff/, "");
-  for (let i = 0; i < s.length; i++) {
-    const c = s[i];
-    if (inQ) {
-      if (c === '"') {
-        if (s[i + 1] === '"') { field += '"'; i++; }
-        else inQ = false;
-      } else field += c;
-    } else {
-      if (c === '"') inQ = true;
-      else if (c === ",") { row.push(field); field = ""; }
-      else if (c === "\n" || c === "\r") {
-        if (c === "\r" && s[i + 1] === "\n") i++;
-        row.push(field); rows.push(row); row = []; field = "";
-      } else field += c;
-    }
-  }
-  if (field !== "" || row.length) { row.push(field); rows.push(row); }
-  return rows.filter((r) => r.some((c) => c.trim() !== ""));
-}
-
-// 读取「清单.csv」为对象数组（按列名映射，兼容旧版缺少「参考图片」列的清单）
-function readManifestCsv(baseDir) {
-  const out = [];
-  try {
-    const csvText = fs.readFileSync(path.join(baseDir, "清单.csv"), "utf8");
-    const rows = parseCsv(csvText);
-    if (rows.length > 1) {
-      const header = rows[0];
-      const idx = (name) => header.findIndex((h) => h === name);
-      const cols = {
-        group: idx("剧本"), shot: idx("镜头号"), scene: idx("场景"), prompt: idx("提示词"),
-        seconds: idx("时长(秒)"), size: idx("分辨率"), ratio: idx("画幅"),
-        file: idx("文件"), url: idx("原地址"), thumb: idx("参考图片"), time: idx("生成时间"),
-      };
-      for (let r = 1; r < rows.length; r++) {
-        const row = rows[r];
-        const file = row[cols.file] || "";
-        if (!file) continue;
-        out.push({
-          group: row[cols.group] || "",
-          shotNo: row[cols.shot] || "",
-          scene: row[cols.scene] || "",
-          prompt: row[cols.prompt] || "",
-          seconds: row[cols.seconds] || "",
-          size: row[cols.size] || "",
-          ratio: row[cols.ratio] || "",
-          file,
-          url: row[cols.url] || "",
-          thumb: row[cols.thumb] || "",
-          time: row[cols.time] || "",
-        });
-      }
-    }
-  } catch {}
-  return out;
-}
-
-app.get("/api/library", (_req, res) => {
-  const baseDir = getVideoDir();
-  const records = [];
-
-  // 先解析「清单.csv」，按「文件」列建立完整元数据映射
-  const csvMap = new Map();
-  for (const m of readManifestCsv(baseDir)) csvMap.set(m.file, m);
-
-  try {
-    const groups = fs.readdirSync(baseDir, { withFileTypes: true });
-    for (const g of groups) {
-      if (!g.isDirectory()) continue;
-      const groupDir = path.join(baseDir, g.name);
-      const files = fs.readdirSync(groupDir);
-      for (const f of files) {
-        const ext = path.extname(f).toLowerCase();
-        if (!VIDEO_EXTS.has(ext)) continue;
-        try {
-          const full = path.join(groupDir, f);
-          const st = fs.statSync(full);
-          const rel = g.name + "/" + f;
-          // 文件名格式：<镜头号>_<label>_<videoId后缀>.<ext>
-          const base = f.slice(0, -ext.length);
-          const parts = base.split("_");
-          const shotRaw = parts[0];
-          const shotNo = /^\d+$/.test(shotRaw) ? parseInt(shotRaw, 10) : null;
-          const suffix = parts.length >= 3 ? parts[parts.length - 1] : "";
-          const label = parts.slice(1, -1).join("_");
-
-          const meta = csvMap.get(rel);
-          let rec;
-          if (meta) {
-            rec = {
-              id: "disk_" + suffix + "_" + (shotNo ?? 0),
-              videoId: "",
-              group: meta.group || g.name,
-              shotNo: meta.shotNo ? parseInt(meta.shotNo, 10) || null : (shotNo === 0 ? null : shotNo),
-              scene: meta.scene || "",
-              prompt: meta.prompt || "",
-              url: meta.url || "",
-              localUrl: "/videos/" + rel,
-              localFile: rel,
-              seconds: meta.seconds || "",
-              size: meta.size || "",
-              ratio: meta.ratio || "",
-              modeLabel: "",
-              createdAt: st.mtimeMs,
-              thumb: meta.thumb || null,
-              bytes: st.size,
-              fromDisk: true,
-            };
-          } else {
-            rec = {
-              id: "disk_" + suffix + "_" + (shotNo ?? 0),
-              videoId: "",
-              group: g.name,
-              shotNo: shotNo === 0 ? null : shotNo,
-              scene: "",
-              prompt: label || "",
-              url: "",
-              localUrl: "/videos/" + rel,
-              localFile: rel,
-              seconds: "",
-              size: "",
-              ratio: "",
-              modeLabel: "",
-              createdAt: st.mtimeMs,
-              thumb: null,
-              bytes: st.size,
-              fromDisk: true,
-            };
-          }
-          records.push(rec);
-        } catch {}
-      }
-    }
-  } catch {
-    // 目录不存在等情况，返回空
-  }
-  records.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-  res.json({ records });
+app.use((err, _req, res, _next) => {
+  if (res.headersSent) return res.end();
+  const status =
+    err.type === "entity.too.large"
+      ? 413
+      : err.code === "LIMIT_FILE_SIZE"
+        ? 413
+        : err.status || 500;
+  res
+    .status(status)
+    .json({
+      error:
+        status === 413 ? "文件或变更过大，请减少单次上传内容" : err.message,
+      code: status === 409 ? "VERSION_CONFLICT" : "REQUEST_FAILED",
+    });
 });
-
-app.listen(PORT, () => {
+const listener = app.listen(PORT, platform.host, () => {
   const key = getApiKey();
   console.log("");
   console.log("  ✦ CineStudio 已启动");
@@ -862,7 +644,14 @@ app.listen(PORT, () => {
   console.log(
     key
       ? `  ✦ API Key 已配置 (${maskKey(key)})`
-      : "  ✦ 尚未配置 API Key，首次使用请在页面右上角「设置」中填入"
+      : "  ✦ 尚未配置 API Key，首次使用请在页面右上角「设置」中填入",
   );
   console.log("");
 });
+
+for (const signal of ["SIGINT", "SIGTERM"])
+  process.once(signal, () => {
+    platform.jobs.stop();
+    listener.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 3000).unref();
+  });

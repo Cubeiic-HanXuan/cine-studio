@@ -13,7 +13,7 @@ let modelList = [DEFAULT_MODEL]; // 可选模型列表（/api/models 动态拉�
 const STORAGE_KEY = "agnes.studio.tasks.v1";
 const POLL_MS = 1500;
 
-const PRICE = { "720P": 0.15, "960P": 0.25, "2K": 0.35 };
+const PRICE = { "720P": 0.15, "1080P": 0.25, "2K": 0.35 };
 
 // Agnes Video 2.5 只有三个 API mode：text / keyframe / reference，没有独立的图生视频模式。
 // 所以界面上的「图生视频」和「关键帧动画」都发 mode:"keyframe"，只是带的媒体字段不同。
@@ -170,6 +170,106 @@ function toast(msg, type = "info", ms = 3400) {
 }
 
 // ---------------------------------------------------------------------------
+// 自定义弹窗（替代原生 prompt / confirm），Promise 风格：
+//   hasInput=true  → 确定时 resolve 输入值（字符串），取消/关闭 resolve null
+//   hasInput=false → 确定时 resolve true，取消/关闭 resolve false
+// 放在 app.js（最先加载）而不是 storyboard.js，因为 characters.js 在它之前加载也要用。
+// ---------------------------------------------------------------------------
+function openDialog(opts) {
+  const {
+    title = "",
+    message = "",
+    inputLabel = "",
+    inputValue = "",
+    inputPlaceholder = "",
+    confirmText = "确定",
+    cancelText = "取消",
+    danger = false,
+    hasInput = false,
+    multiline = false,
+    wide = false,
+  } = opts;
+
+  return new Promise((resolve) => {
+    const mask = el("div", "dialog-mask");
+    const card = el("div", "dialog-card" + (wide ? " dialog-card--wide" : ""));
+    card.setAttribute("role", "dialog");
+    card.setAttribute("aria-modal", "true");
+
+    if (title) {
+      const h = el("h3", "dialog-title");
+      h.textContent = title;
+      card.appendChild(h);
+    }
+    if (message) {
+      const m = el("p", "dialog-message");
+      m.innerHTML = message; // 允许传入 <b> 等简单标记
+      card.appendChild(m);
+    }
+
+    let inputEl = null;
+    if (hasInput) {
+      if (inputLabel) {
+        const lab = el("label", "dialog-label");
+        lab.textContent = inputLabel;
+        card.appendChild(lab);
+      }
+      inputEl = el(multiline ? "textarea" : "input", "dialog-input");
+      if (multiline) inputEl.rows = 7;
+      else inputEl.type = "text";
+      inputEl.value = inputValue;
+      inputEl.placeholder = inputPlaceholder || "";
+      inputEl.autocomplete = "off";
+      card.appendChild(inputEl);
+    }
+
+    const actions = el("div", "dialog-actions");
+    const cancelBtn = el("button", "btn btn--ghost");
+    cancelBtn.type = "button";
+    cancelBtn.textContent = cancelText;
+    const okBtn = el("button", "btn " + (danger ? "btn--danger" : "btn--primary"));
+    okBtn.type = "button";
+    okBtn.textContent = confirmText;
+    actions.append(cancelBtn, okBtn);
+    card.appendChild(actions);
+
+    mask.appendChild(card);
+    document.body.appendChild(mask);
+
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      document.removeEventListener("keydown", onEsc);
+      document.body.style.overflow = "";
+      mask.remove();
+      resolve(val);
+    };
+
+    cancelBtn.addEventListener("click", () => finish(hasInput ? null : false));
+    okBtn.addEventListener("click", () => finish(hasInput ? (inputEl ? inputEl.value.trim() : "") : true));
+    mask.addEventListener("click", (e) => { if (e.target === mask) finish(hasInput ? null : false); });
+
+    function onEsc(e) {
+      if (e.key === "Escape") finish(hasInput ? null : false);
+    }
+    document.addEventListener("keydown", onEsc);
+
+    document.body.style.overflow = "hidden";
+    if (inputEl) {
+      inputEl.focus();
+      if (!multiline) inputEl.select();
+      inputEl.addEventListener("keydown", (e) => {
+        // 多行输入里回车是换行，不该当成「确定」
+        if (e.key === "Enter" && !multiline) { e.preventDefault(); okBtn.click(); }
+      });
+    } else {
+      okBtn.focus();
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------
 // 提示词
 // ---------------------------------------------------------------------------
 function updatePromptCount() {
@@ -255,7 +355,7 @@ function renderRatios() {
 // ---------------------------------------------------------------------------
 // 不同模型支持的分辨率不同：agnes-video-2.5-flash 等 flash 系列仅支持 720P
 function allowedSizes(model) {
-  return /flash/i.test(model || "") ? ["720P"] : ["720P", "960P", "2K"];
+  return /flash/i.test(model || "") ? ["720P"] : ["720P", "1080P", "2K"];
 }
 
 // 按当前模型刷新所有分辨率选择控件（主表单 seg + 分镜脚本下拉）的可用状态
@@ -306,6 +406,7 @@ secondsEl.addEventListener("input", () => { updateSlider(); updateCost(); });
 
 function updateCost() {
   const sec = +secondsEl.value;
+  if (isFlashModel() || (currentMode === "multi" && media.video.length)) { costLine.textContent = "费用待核对 · 按实际模型和参考视频计费"; return; }
   const cost = sec * PRICE[currentSize];
   costLine.innerHTML = `预估 <b>¥${cost.toFixed(2)}</b> · ${sec} 秒 ${currentSize} · ${currentRatio}`;
 }
@@ -733,17 +834,11 @@ function extractUrl(data) {
   );
 }
 
-function saveTasks() {
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(tasks));
-  } catch {}
-  if (window.CineStore) CineStore.persist("tasks");
-}
+function saveTasks() { if (window.CineStore) CineStore.set("tasks", tasks); }
 
 function loadTasks() {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    tasks = raw ? JSON.parse(raw).filter((t) => t && t.videoId) : [];
+    tasks = CineStore.get("tasks").filter(t => t && t.videoId);
   } catch {
     tasks = [];
   }
@@ -757,17 +852,14 @@ const LIBRARY_KEY = "agnes.studio.library.v1";
 
 function readLibrary() {
   try {
-    const l = JSON.parse(localStorage.getItem(LIBRARY_KEY) || "[]");
+    const l = CineStore.get("library");
     return Array.isArray(l) ? l : [];
   } catch {
     return [];
   }
 }
 
-function writeLibrary(list) {
-  try { localStorage.setItem(LIBRARY_KEY, JSON.stringify(list)); } catch {}
-  if (window.CineStore) CineStore.persist("library");
-}
+function writeLibrary(list) { if (window.CineStore) CineStore.set("library", list); }
 
 function addToLibrary(record) {
   if (!record || (!record.url && !record.videoId)) return;
@@ -1014,7 +1106,13 @@ function renderTaskBody(task, body) {
     const retry = el("button", "mini-btn");
     retry.type = "button";
     retry.innerHTML = `<svg viewBox="0 0 24 24" fill="none"><path d="M4 12a8 8 0 1 0 2.3-5.7M4 4v5h5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>重试`;
-    retry.addEventListener("click", () => createTask(task.request, task));
+    retry.addEventListener("click", async () => {
+      if (task.jobId || task.videoId?.startsWith("job_")) {
+        toast("请在制作台的后台任务中查看结果或恢复查询；需要新版本时请重新填写后生成。", "info", 5000);
+        return;
+      }
+      refreshTask(task);
+    });
     actions.appendChild(retry);
 
     const refresh = el("button", "mini-btn");
@@ -1116,17 +1214,7 @@ async function createTask(requestBody, retryOf) {
   setBusy(true);
   let data;
   try {
-    const res = await fetch("/api/videos", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(requestBody),
-    });
-    data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      toast(data.error || `创建失败（HTTP ${res.status}）`, "err", 6000);
-      setBusy(false);
-      return;
-    }
+    data = await CineJobs.submit("/api/videos", requestBody);
   } catch (err) {
     toast("无法连接本地服务：" + err.message, "err");
     setBusy(false);
@@ -1141,7 +1229,7 @@ async function createTask(requestBody, retryOf) {
   }
 
   const task = {
-    id: uid(),
+    id: videoId,
     videoId,
     taskId: data.id || data.task_id || videoId,
     status: data.status || "queued",
@@ -1157,11 +1245,12 @@ async function createTask(requestBody, retryOf) {
     url: null,
     error: null,
     request: requestBody,
+    jobId: data.jobId || null,
     createdAt: Date.now(),
     pollerActive: false,
   };
 
-  if (retryOf) tasks = tasks.filter((t) => t !== retryOf);
+  if (tasks.some(t => t.videoId === videoId)) { setBusy(false); resumePolling(); return; }
   tasks.push(task);
   saveTasks();
   renderTasks();
@@ -1192,10 +1281,12 @@ async function poll(task) {
         task.status = data.status || task.status;
         task.progress = typeof data.progress === "number" ? data.progress : task.progress;
         task.url = extractUrl(data) || task.url || null;
+        if (data.localUrl) { task.localUrl = data.localUrl; task.localFile = data.localFile; task.assetId = data.assetId; }
+        task.jobStatus = data.jobStatus || task.jobStatus;
         task.error = data.error?.message || data.error || null;
       } else {
-        task.status = "error";
-        task.error = data.error || `查询失败（HTTP ${res.status}）`;
+        task.error = data.error || `查询暂不可用（HTTP ${res.status}），将继续恢复`;
+        await sleep(5000); continue;
       }
       saveTasks();
       updateTask(task);
@@ -1207,11 +1298,9 @@ async function poll(task) {
         break;
       }
     } catch (err) {
-      task.status = "error";
-      task.error = err.message;
-      saveTasks();
+      task.error = "连接中断，后台仍会继续处理：" + err.message;
       updateTask(task);
-      break;
+      await sleep(5000); continue;
     }
     await sleep(POLL_MS);
   }
@@ -1219,7 +1308,7 @@ async function poll(task) {
   // 完成后：先记入视频库（与生成队列解耦），再自动下载到本地存储目录
   if (task.status === "completed" && task.url) {
     addToLibrary(taskToLibraryRecord(task));
-    archiveTask(task);
+    if (!task.localUrl) archiveTask(task);
   }
 }
 
@@ -1272,6 +1361,7 @@ async function refreshTask(task) {
       task.status = data.status || task.status;
       task.progress = typeof data.progress === "number" ? data.progress : task.progress;
       task.url = extractUrl(data) || task.url || null;
+      if (data.localUrl) { task.localUrl = data.localUrl; task.localFile = data.localFile; task.assetId = data.assetId; }
       task.error = data.error?.message || data.error || null;
       saveTasks();
       updateTask(task);

@@ -39,11 +39,12 @@ const sbImportFile = document.getElementById("sbImportFile");
 // ---------------------------------------------------------------------------
 function loadProjects() {
   try {
-    projects = JSON.parse(localStorage.getItem(SB_KEY) || "[]");
+    projects = CineStore.get("projects");
   } catch {
     projects = [];
   }
   if (!Array.isArray(projects)) projects = [];
+  projects.forEach(p => { if (p.size === "960P") p.size = "1080P"; });
   projects.forEach((p) =>
     (p.shots || []).forEach((s) => {
       if (s.task) s.task.pollerActive = false;
@@ -55,10 +56,8 @@ function loadProjects() {
   }
 }
 
-function saveProjects() {
-  try { localStorage.setItem(SB_KEY, JSON.stringify(projects)); } catch {}
-  if (window.CineStore) CineStore.persist("projects");
-}
+function saveProjects() { if (window.CineStore) CineStore.set("projects", projects); }
+function projectForShot(shot) { return projects.find(p => p.shots.some(s => s.id === shot.id)); }
 
 function currentProject() {
   return projects.find((p) => p.id === currentProjectId) || projects[0];
@@ -96,8 +95,15 @@ function normalizeShot(s) {
     refImage: s.refImage && s.refImage.url
       ? { url: s.refImage.url, localUrl: s.refImage.localUrl || null, name: s.refImage.name || "" }
       : null,
+    // 角色绑定：数组 = 手动指定（[] 表示本镜不用参考图），null = 跟随自动识别。
+    // 导入的剧本一律是 null，不必在 691 条镜头里预写任何东西。
+    cast: Array.isArray(s.cast) ? s.cast.filter((x) => typeof x === "string") : null,
     note: s.note || "",
     task: s.task && s.task.videoId ? { ...s.task, pollerActive: false } : null,
+    takes: Array.isArray(s.takes) ? s.takes : [],
+    selectedTakeId: s.selectedTakeId || null,
+    _src: s._src ? structuredClone(s._src) : null,
+    castVariants: s.castVariants || {},
   };
 }
 
@@ -119,101 +125,6 @@ function makeSelect(options, selectedValue) {
 function shotEl(shot, sel) {
   const card = document.querySelector('.shot-card[data-id="' + shot.id + '"]');
   return card ? card.querySelector(sel) : null;
-}
-
-// ---------------------------------------------------------------------------
-// 自定义弹窗（替代原生 prompt / confirm），Promise 风格：
-//   hasInput=true  → 确定时 resolve 输入值（字符串），取消/关闭 resolve null
-//   hasInput=false → 确定时 resolve true，取消/关闭 resolve false
-// ---------------------------------------------------------------------------
-function openDialog(opts) {
-  const {
-    title = "",
-    message = "",
-    inputLabel = "",
-    inputValue = "",
-    inputPlaceholder = "",
-    confirmText = "确定",
-    cancelText = "取消",
-    danger = false,
-    hasInput = false,
-  } = opts;
-
-  return new Promise((resolve) => {
-    const mask = el("div", "dialog-mask");
-    const card = el("div", "dialog-card");
-    card.setAttribute("role", "dialog");
-    card.setAttribute("aria-modal", "true");
-
-    if (title) {
-      const h = el("h3", "dialog-title");
-      h.textContent = title;
-      card.appendChild(h);
-    }
-    if (message) {
-      const m = el("p", "dialog-message");
-      m.innerHTML = message; // 允许传入 <b> 等简单标记
-      card.appendChild(m);
-    }
-
-    let inputEl = null;
-    if (hasInput) {
-      if (inputLabel) {
-        const lab = el("label", "dialog-label");
-        lab.textContent = inputLabel;
-        card.appendChild(lab);
-      }
-      inputEl = el("input", "dialog-input");
-      inputEl.type = "text";
-      inputEl.value = inputValue;
-      inputEl.placeholder = inputPlaceholder || "";
-      inputEl.autocomplete = "off";
-      card.appendChild(inputEl);
-    }
-
-    const actions = el("div", "dialog-actions");
-    const cancelBtn = el("button", "btn btn--ghost");
-    cancelBtn.type = "button";
-    cancelBtn.textContent = cancelText;
-    const okBtn = el("button", "btn " + (danger ? "btn--danger" : "btn--primary"));
-    okBtn.type = "button";
-    okBtn.textContent = confirmText;
-    actions.append(cancelBtn, okBtn);
-    card.appendChild(actions);
-
-    mask.appendChild(card);
-    document.body.appendChild(mask);
-
-    let settled = false;
-    const finish = (val) => {
-      if (settled) return;
-      settled = true;
-      document.removeEventListener("keydown", onEsc);
-      document.body.style.overflow = "";
-      mask.remove();
-      resolve(val);
-    };
-
-    cancelBtn.addEventListener("click", () => finish(hasInput ? null : false));
-    okBtn.addEventListener("click", () => finish(hasInput ? (inputEl ? inputEl.value.trim() : "") : true));
-    mask.addEventListener("click", (e) => { if (e.target === mask) finish(hasInput ? null : false); });
-
-    function onEsc(e) {
-      if (e.key === "Escape") finish(hasInput ? null : false);
-    }
-    document.addEventListener("keydown", onEsc);
-
-    document.body.style.overflow = "hidden";
-    if (inputEl) {
-      inputEl.focus();
-      inputEl.select();
-      inputEl.addEventListener("keydown", (e) => {
-        if (e.key === "Enter") { e.preventDefault(); okBtn.click(); }
-      });
-    } else {
-      okBtn.focus();
-    }
-  });
 }
 
 // ---------------------------------------------------------------------------
@@ -240,9 +151,11 @@ function renderStoryboard() {
   sbList.innerHTML = "";
   if (!proj.shots.length) {
     sbList.appendChild(sbEmpty);
+    renderCastStat();
     return;
   }
   proj.shots.forEach((shot, i) => sbList.appendChild(makeShotCard(shot, i)));
+  renderCastStat();
 }
 
 function makeShotCard(shot, index) {
@@ -292,6 +205,8 @@ function makeShotCard(shot, index) {
   desc.placeholder = "主体与场景 · 动作 · 镜头语言 · 视觉风格 · 声音";
   desc.value = shot.description || "";
   desc.addEventListener("input", () => { shot.description = desc.value; persist(); });
+  // 自动识别跟着描述走，但按 change（失焦）刷新而不是每次击键，避免整行 chip 抖动
+  desc.addEventListener("change", () => renderShotCast(shot, shotEl(shot, ".shot-cast")));
   descWrap.append(descLabel, desc);
 
   const diaWrap = el("div", "shot-field");
@@ -357,18 +272,230 @@ function makeShotCard(shot, index) {
   actions.append(genBtn, upBtn, downBtn, delBtn);
 
   // ---- 组装 ----
-  card.append(head, body, meta, resultEl, actions);
+  const castEl = el("div", "shot-cast");
+  card.append(head, castEl, body, meta, resultEl, actions);
 
   // 模式切换：切换参考图区域的显示
   modeSel.addEventListener("change", () => {
     shot.mode = modeSel.value;
     persist();
     renderShotMedia(shot, mediaEl);
+    renderShotCast(shot, castEl); // 图生视频与角色参考互斥，提示要跟着变
   });
 
+  renderShotCast(shot, castEl);
   renderShotMedia(shot, mediaEl);
   renderShotResult(shot, resultEl);
   return card;
+}
+
+// ---------------------------------------------------------------------------
+// 角色绑定
+// ---------------------------------------------------------------------------
+const CIRCLED = ["", "①", "②", "③", "④", "⑤"];
+
+function renderShotCast(shot, castEl) {
+  if (!castEl || !window.CineCast) return;
+  castEl.innerHTML = "";
+
+  const chars = CineCast.all();
+  const cap = CineCast.cap();
+  const resolved = CineCast.resolveCast(shot, chars);
+  const picks = CineCast.pickRefs(shot, chars, cap);
+  const indexOf = new Map(picks.map((p) => [p.character.id, p.index]));
+
+  const label = el("span", "shot-cast__label");
+  label.textContent = "角色";
+  castEl.appendChild(label);
+
+  const chips = el("div", "chips shot-cast__chips");
+  if (!resolved.length) {
+    const none = el("span", "shot-cast__none");
+    none.textContent = Array.isArray(shot.cast) ? "本镜不用参考图" : "未识别到角色";
+    chips.appendChild(none);
+  }
+
+  resolved.forEach((item) => {
+    const c = item.character;
+    const n = c ? indexOf.get(c.id) : null;
+    const chip = el("span", "chip shot-cast__chip" + (n ? "" : " chip--muted"));
+    const text = el("span");
+    text.textContent = item.label + (n ? " " + CIRCLED[n] : "");
+    chip.appendChild(text);
+
+    if (!c) {
+      chip.classList.add("chip--ghost");
+      chip.title = "角色库里没有「" + item.label + "」，点击建档";
+      text.addEventListener("click", () => quickCreateCharacter(item.label, shot, castEl));
+    } else if (!n) {
+      chip.title = CineCast.primaryRef(c)
+        ? `超出每镜 ${cap} 张的上限，本镜保留纯文字人设`
+        : "还没配定妆照，本镜保留纯文字人设";
+    } else {
+      chip.title = `已绑定 <Picture ${n}>`;
+    }
+
+    const x = el("button", "chip__x");
+    x.type = "button";
+    x.textContent = "✕";
+    x.title = "从本镜移除";
+    x.addEventListener("click", () => {
+      shot.cast = resolved.filter((r) => r !== item && r.character).map((r) => r.character.id);
+      persist();
+      renderShotCast(shot, shotEl(shot, ".shot-cast"));
+    });
+    chip.appendChild(x);
+    chips.appendChild(chip);
+  });
+  castEl.appendChild(chips);
+
+  // ---- 右侧工具 ----
+  const tools = el("div", "shot-cast__tools");
+
+  const state = el("span", "shot-cast__state" + (Array.isArray(shot.cast) ? " is-manual" : ""));
+  state.textContent = Array.isArray(shot.cast) ? "手动" : "自动";
+  state.title = Array.isArray(shot.cast)
+    ? "已手动指定，不再跟随画面描述变化"
+    : "跟随「画面描述」的人设块自动识别";
+  tools.appendChild(state);
+
+  if (Array.isArray(shot.cast)) {
+    const reset = el("button", "mini-btn");
+    reset.type = "button";
+    reset.textContent = "恢复自动";
+    reset.addEventListener("click", () => {
+      shot.cast = null;
+      persist();
+      renderShotCast(shot, shotEl(shot, ".shot-cast"));
+    });
+    tools.appendChild(reset);
+  }
+
+  const addBtn = el("button", "mini-btn");
+  addBtn.type = "button";
+  addBtn.textContent = "＋ 角色";
+  addBtn.addEventListener("click", () => addCastToShot(shot, resolved));
+  tools.appendChild(addBtn);
+
+  const preview = el("button", "mini-btn");
+  preview.type = "button";
+  preview.textContent = "预览最终 prompt";
+  preview.addEventListener("click", () => previewShotPrompt(shot));
+  tools.appendChild(preview);
+
+  if (shot.mode === "image" && picks.length) {
+    const warn = el("span", "shot-cast__warn");
+    warn.textContent = "图生视频下不生效";
+    warn.title = "first_frame 属于 keyframe 模式，与 reference 的 images[] 互斥，不能同时发送";
+    tools.appendChild(warn);
+  }
+  castEl.appendChild(tools);
+  for (const item of resolved) {
+    const c = item.character;
+    if (!c?.variants?.length) continue;
+    const choice = el("select", "shot-select"); choice.title = c.name + "的造型";
+    const defaultOption = el("option"); defaultOption.value = ""; defaultOption.textContent = c.name + " · 默认造型"; choice.append(defaultOption);
+    for (const v of c.variants) { const option = el("option"); option.value = v.id; option.textContent = v.name; choice.append(option); }
+    choice.value = shot.castVariants?.[c.id] || "";
+    choice.addEventListener("change", () => { shot.castVariants ||= {}; shot.castVariants[c.id] = choice.value; persist(); renderShotCast(shot, castEl); });
+    castEl.append(choice);
+  }
+}
+
+async function quickCreateCharacter(name, shot, castEl) {
+  const ok = await openDialog({
+    title: "建档角色",
+    message: `把「<b>${esc(name)}</b>」加入角色库？建档后去「角色库」配一张定妆照，本镜就会自动带上参考图。`,
+    confirmText: "建档",
+  });
+  if (!ok) return;
+  const c = await CineCast.create(name);
+  if (c) {
+    toast(`已建档「${c.name}」，去角色库配定妆照即可生效`, "ok", 4200);
+    renderShotCast(shot, castEl || shotEl(shot, ".shot-cast"));
+  }
+}
+
+async function addCastToShot(shot, resolved) {
+  const chars = CineCast.all();
+  if (!chars.length) { toast("角色库还是空的，先去「角色库」建档", "info", 3200); return; }
+  const have = new Set(resolved.filter((r) => r.character).map((r) => r.character.id));
+  const avail = chars.filter((c) => !have.has(c.id));
+  if (!avail.length) { toast("角色库里的角色都已在本镜中", "info"); return; }
+
+  const ready = avail.filter((c) => CineCast.primaryRef(c)).map((c) => c.name);
+  const name = await openDialog({
+    title: "给本镜添加角色",
+    message: ready.length
+      ? "已配定妆照的可选角色：<b>" + esc(ready.join("、")) + "</b>"
+      : "角色库里还没有配好定妆照的角色，加进来也只会保留纯文字人设。",
+    inputLabel: "角色名",
+    inputPlaceholder: "输入角色库里的名字",
+    confirmText: "添加",
+    hasInput: true,
+  });
+  if (!name) return;
+
+  const c = CineCast.findByLabel(chars, name);
+  if (!c) { toast(`角色库里没有「${name}」`, "err"); return; }
+  if (have.has(c.id)) { toast("该角色已在本镜中", "info"); return; }
+  shot.cast = [...resolved.filter((r) => r.character).map((r) => r.character.id), c.id];
+  persist();
+  renderShotCast(shot, shotEl(shot, ".shot-cast"));
+}
+
+// 展示真正会发出去的那份 prompt —— 标签注入是隐式的，不给看就没法校对
+async function previewShotPrompt(shot) {
+  const { body, error } = buildShotRequest(shot);
+  if (error) { toast(error, "err"); return; }
+  const meta = [`mode: ${body.mode}`];
+  if (body.images?.length) meta.push(`images: ${body.images.length} 张`);
+  if (body.first_frame) meta.push("first_frame: 1 张");
+  meta.push(`${body.seconds} 秒 · ${body.size} · ${body.aspect_ratio}`);
+
+  const v = await openDialog({
+    title: "最终 prompt",
+    message: esc(meta.join(" · ")),
+    inputLabel: "实际发送给模型的完整提示词",
+    inputValue: body.prompt,
+    confirmText: "复制",
+    cancelText: "关闭",
+    hasInput: true,
+    multiline: true,
+    wide: true,
+  });
+  if (v != null) {
+    try { await navigator.clipboard.writeText(v); toast("提示词已复制", "ok"); }
+    catch { toast("复制失败，请手动选择复制", "err"); }
+  }
+}
+
+// 本剧本的参考图覆盖率 + 最该优先配定妆照的角色
+function renderCastStat() {
+  const statEl = document.getElementById("sbCastStat");
+  if (!statEl || !window.CineCast) return;
+  const proj = currentProject();
+  if (!proj || !proj.shots.length) { statEl.textContent = ""; return; }
+
+  const chars = CineCast.all();
+  const cap = CineCast.cap();
+  let covered = 0;
+  const missing = new Map();
+  proj.shots.forEach((s) => {
+    if (CineCast.pickRefs(s, chars, cap).length) covered++;
+    CineCast.resolveCast(s, chars).forEach((r) => {
+      if (r.character && CineCast.primaryRef(r.character)) return;
+      const key = r.character ? r.character.name : r.label;
+      missing.set(key, (missing.get(key) || 0) + 1);
+    });
+  });
+
+  const top = [...missing.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 3)
+    .map(([n, c]) => `${n}(${c})`);
+  statEl.textContent =
+    `${covered}/${proj.shots.length} 镜可用参考图` + (top.length ? ` · 待配定妆照：${top.join("、")}` : "");
 }
 
 // ---------------------------------------------------------------------------
@@ -524,8 +651,15 @@ function renderShotResult(shot, resultEl) {
     resultEl.appendChild(err);
     const retry = el("button", "mini-btn");
     retry.type = "button";
-    retry.textContent = "重试";
-    retry.addEventListener("click", () => generateShot(shot));
+    retry.textContent = "恢复原任务";
+    retry.addEventListener("click", async () => {
+      try {
+        const response = await fetch("/api/jobs/" + encodeURIComponent(t.videoId) + "/reconcile", {method:"POST",headers:{"Content-Type":"application/json"},body:"{}"});
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || "恢复失败");
+        t.status = "in_progress"; t.error = null; t.pollerActive = false; persist(); pollShot(shot);
+      } catch(e) { toast(e.message + "；可在制作台核对供应商任务", "err", 6000); }
+    });
     resultEl.appendChild(retry);
   }
 }
@@ -534,26 +668,46 @@ function renderShotResult(shot, resultEl) {
 // 生成
 // ---------------------------------------------------------------------------
 function buildShotRequest(shot) {
-  const proj = currentProject();
+  const proj = projectForShot(shot) || currentProject();
   const description = (shot.description || "").trim();
   if (!description) return { error: "请先填写「画面描述」" };
   const mode = shot.mode || "text";
   const body = {
-    prompt: description,
+    prompt: description + "\n\n镜头设置：" + (shot.shotSize || "中景") + "；运镜：" + (shot.cameraMove || "固定") + "。",
     seconds: String(shot.seconds || 5),
     size: proj.size || "720P",
     aspect_ratio: proj.aspect_ratio || "9:16",
     mode: mode === "image" ? "keyframe" : "text",
     model: currentModel, // 复用 app.js 顶栏选择的模型
   };
+
   if (mode === "image") {
     if (!shot.refImage?.url || shot.refImage.uploading) return { error: "图生视频需要先上传参考图" };
-    body.first_frame = shot.refImage.url;
+    body.first_frame = shot.refImage.localUrl || shot.refImage.url;
+    // first_frame 属于 keyframe，images[] 属于 reference，两者互斥。
+    // 所以图生视频模式下角色定妆照不参与，界面上也会明确提示。
+    return { body, picks: [] };
   }
-  return { body };
+
+  for (const [characterId, variantId] of Object.entries(shot.castVariants || {})) {
+    const character = window.CineCast?.all().find(c => c.id === characterId);
+    const variant = character?.variants?.find(v => v.id === variantId);
+    if (variant?.desc) body.prompt += "\n本镜造型约束：" + character.name + "，" + variant.desc + "。";
+  }
+
+  // 文生视频：本镜若有可用的角色定妆照，就升级成 reference 模式，
+  // 把图连同 <Picture N> 标签一起发出去，把角色长相锁住。
+  const picks = window.CineCast ? CineCast.pickRefs(shot, CineCast.all(), CineCast.cap()) : [];
+  if (picks.length) {
+    body.mode = "reference";
+    body.images = picks.map((p) => p.ref.localUrl || p.ref.url);
+    body.prompt = CineCast.injectCast(body.prompt, picks);
+  }
+  return { body, picks };
 }
 
 async function generateShot(shot, genBtn, opts) {
+  if (["submission_unknown", "needs_review"].includes(shot.task?.jobStatus)) { toast("上次提交结果待对账，请先在制作台核对，避免重复付费", "err", 6000); return; }
   if (shot.task && ["queued", "in_progress"].includes(shot.task.status)) {
     toast("该镜头已在生成中", "info", 2000);
     return;
@@ -564,18 +718,17 @@ async function generateShot(shot, genBtn, opts) {
   if (genBtn) { genBtn.disabled = true; genBtn.classList.add("is-busy"); }
 
   try {
-    const res = await fetch("/api/videos", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) { toast(data.error || "创建失败", "err", 5000); return; }
+    await CineStore.flush();
+    const data = await CineJobs.submit("/api/videos", { ...body, context: { projectId: projectForShot(shot)?.id, shotId: shot.id } });
     const videoId = data.video_id || data.id || data.task_id;
     if (!videoId) { toast("响应缺少 video_id", "err"); return; }
 
+    if (shot.task && shot.task.videoId !== videoId) { shot.takes ||= []; if (!shot.takes.some(t => t.videoId === shot.task.videoId)) shot.takes.push({ ...shot.task }); }
     shot.task = {
       videoId,
+      jobId: data.jobId,
+      projectId: projectForShot(shot)?.id,
+      request: body,
       taskId: data.id || data.task_id || videoId,
       status: data.status || "queued",
       progress: data.progress || 0,
@@ -619,29 +772,28 @@ async function pollShot(shot) {
         t.status = data.status || t.status;
         t.progress = typeof data.progress === "number" ? data.progress : t.progress;
         t.url = extractUrl(data) || t.url || null;
+        if (data.localUrl) { t.localUrl = data.localUrl; t.localFile = data.localFile; t.assetId = data.assetId; }
+        t.jobStatus = data.jobStatus;
         t.error = data.error?.message || data.error || null;
       } else {
-        t.status = "error";
-        t.error = data.error || "查询失败（HTTP " + res.status + "）";
+        t.error = data.error || "查询暂不可用，后台将继续恢复";
+        await sleep(5000); continue;
       }
       persist();
       renderShotResult(shot, shotEl(shot, ".shot-result"));
       if (t.status === "completed") { toast("镜头生成完成 🎬", "ok", 2000); break; }
       if (t.status === "failed" || t.status === "error") break;
     } catch (err) {
-      t.status = "error";
-      t.error = err.message;
-      persist();
-      renderShotResult(shot, shotEl(shot, ".shot-result"));
-      break;
+      t.error = "连接中断，后台仍会继续处理：" + err.message;
+      await sleep(5000); continue;
     }
     await sleep(POLL_SB_MS);
   }
   t.pollerActive = false;
   // 完成后：记入视频库（与项目数据解耦）+ 自动下载到本地
-  if (t.status === "completed" && t.url) {
-    addToLibrary(shotToLibraryRecord(shot, currentProject()));
-    archiveShot(shot);
+  if (shot.task === t && t.status === "completed" && t.url) {
+    addToLibrary(shotToLibraryRecord(shot, projectForShot(shot)));
+    if (!t.localUrl) archiveShot(shot);
   }
 }
 
@@ -658,8 +810,8 @@ function shotToLibraryRecord(shot, proj) {
     localUrl: t.localUrl || null,
     localFile: t.localFile || null,
     seconds: shot.seconds,
-    size: proj ? proj.size : "720P",
-    ratio: proj ? proj.aspect_ratio : "9:16",
+    size: t.request?.size || (proj ? proj.size : "720P"),
+    ratio: t.request?.aspect_ratio || (proj ? proj.aspect_ratio : "9:16"),
     modeLabel: shot.mode === "image" ? "图生视频" : "文生视频",
     createdAt: t.createdAt || (proj && proj.updatedAt) || Date.now(),
     thumb: (shot.refImage && (shot.refImage.localUrl || shot.refImage.url)) || null,
@@ -667,7 +819,8 @@ function shotToLibraryRecord(shot, proj) {
 }
 
 async function archiveShot(shot) {
-  const proj = currentProject();
+  const proj = projectForShot(shot);
+  if (!proj) return;
   const t = shot.task;
   if (!t || !t.url) return;
   try {
@@ -708,7 +861,7 @@ async function archiveShot(shot) {
 async function batchGenerate() {
   const proj = currentProject();
   if (!proj) return;
-  const pending = proj.shots.filter((s) => !(s.task && s.task.status === "completed" && s.task.url));
+  const pending = proj.shots.filter((s) => !["submission_unknown", "needs_review"].includes(s.task?.jobStatus) && !(s.task && s.task.status === "completed" && s.task.url));
   if (!pending.length) { toast("所有镜头均已生成", "info"); return; }
 
   for (let i = 0; i < pending.length; i++) {
@@ -722,12 +875,24 @@ async function batchGenerate() {
   if (!toGen.length) { toast("剩余镜头都已在生成中", "info"); return; }
 
   setBatchBusy(true);
-  toast("开始批量生成 " + toGen.length + " 个镜头…", "info", 2600);
-  for (const s of toGen) {
-    await generateShot(s, null, { silent: true });
-    await sleep(1500); // 拉开创建间隔，避免触发限流
-  }
-  setBatchBusy(false);
+  try {
+    await CineStore.flush();
+    const batchKey = proj._batchSubmitKey ||= crypto.randomUUID();
+    const items = toGen.map(s => ({request: buildShotRequest(s).body, context: {projectId:proj.id, shotId:s.id}}));
+    const response = await fetch("/api/batches", {method:"POST",headers:{"Content-Type":"application/json","Idempotency-Key":batchKey},body:JSON.stringify({items})});
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "批次提交失败");
+    delete proj._batchSubmitKey;
+    for (let i = 0; i < toGen.length; i++) {
+      const shot = toGen[i];
+      if (shot.task) { shot.takes ||= []; shot.takes.push({...shot.task}); }
+      shot.task = {...data.jobs[i],videoId:data.jobs[i].video_id,request:items[i].request,pollerActive:false};
+      pollShot(shot);
+    }
+    saveProjects(); renderStoryboard();
+    toast("已交给后台处理 " + toGen.length + " 个镜头，可以关闭页面", "ok");
+  } catch (e) { toast(e.message, "err", 6000); }
+  finally { setBatchBusy(false); }
 }
 
 function setBatchBusy(b) {
@@ -753,6 +918,7 @@ function addShot() {
     seconds: 5,
     mode: "text",
     refImage: null,
+    cast: null,
     note: "",
     task: null,
   });
@@ -863,7 +1029,7 @@ sbImportFile.addEventListener("change", async () => {
     if (!data || !Array.isArray(data.shots)) throw new Error("文件缺少 shots 数组");
     const p = newProject(data.name || f.name.replace(/\.json$/i, ""));
     p.shots = (data.shots || []).map(normalizeShot);
-    p.size = data.size || "720P";
+    p.size = data.size === "960P" ? "1080P" : data.size || "720P";
     p.aspect_ratio = data.aspect_ratio || "9:16";
     projects.push(p);
     currentProjectId = p.id;
@@ -891,11 +1057,16 @@ document.querySelectorAll(".view-tab").forEach((tab) => {
     sbView.hidden = view !== "storyboard";
     const iv = document.getElementById("imagesView");
     if (iv) iv.hidden = view !== "images";
+    const cv = document.getElementById("charactersView");
+    if (cv) cv.hidden = view !== "characters";
     const vv = document.getElementById("videosView");
     if (vv) vv.hidden = view !== "videos";
     if (view === "storyboard") renderStoryboard();
     if (view === "images" && typeof renderImages === "function") renderImages();
+    if (view === "characters" && typeof renderCharacters === "function") renderCharacters();
     if (view === "videos" && typeof renderVideos === "function") renderVideos();
+    const pv = document.getElementById("productionView"); if (pv) pv.hidden = view !== "production";
+    if (view === "production" && window.CineProduction) CineProduction.refresh();
   });
 });
 
@@ -923,6 +1094,11 @@ function initStoryboard() {
   loadProjects();
   renderProjectSelect();
   renderStoryboard();
+  // 角色库变动（新建 / 配了定妆照 / 改上限）后刷新角色行。
+  // 只在分镜视图可见时重渲染：一个剧本可能有几十条镜头，后台白跑没必要。
+  if (window.CineCast) {
+    CineCast.onChange(() => { if (!sbView.hidden) renderStoryboard(); });
+  }
   // 恢复未完成镜头的轮询
   projects.forEach((p) =>
     p.shots.forEach((s) => {
