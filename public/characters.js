@@ -627,7 +627,12 @@ async function generatePortrait(c, btn) {
   if (btn) { btn.disabled = true; btn.classList.add("is-busy"); btn.textContent = "生成中…"; }
   toast("正在生成定妆照，约需几秒到几十秒…", "info", 4000);
   try {
-    const data = await CineJobs.image({ prompt, size: PORTRAIT_SIZE, model: PORTRAIT_MODEL }, {characterId:c.id});
+    const data = await CineJobs.image({
+      provider: window.CineModels?.provider?.() || "agnes",
+      prompt,
+      size: PORTRAIT_SIZE,
+      model: window.CineModels?.imageModel?.() || PORTRAIT_MODEL,
+    }, {characterId:c.id});
 
     const first = Array.isArray(data.data) ? data.data[0] : null;
     const remote = first?.url;

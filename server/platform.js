@@ -9,10 +9,14 @@ import { Store, COLLECTIONS, entityKey } from "./database.js";
 import { acquireWorkspaceLock } from "./lock.js";
 import { MediaStore, publicAsset, probe } from "./media.js";
 import {
-  AgnesProvider,
-  CAPABILITIES,
+  ProviderRegistry,
+  PROVIDERS,
   validateVideo,
   validateImage,
+  providerSettings,
+  activeProviderId,
+  capabilitiesFor,
+  imageModelsFor,
 } from "./providers.js";
 import { JobManager, taskView } from "./jobs.js";
 import { accessGuard, safeFetch, resolvePublic } from "./network.js";
@@ -61,7 +65,22 @@ export function installPlatform(
     allowPrivate,
     publish,
   });
-  const provider = new AgnesProvider({ getConfig, media, allowPrivate });
+  const provider = new ProviderRegistry({ getConfig, media, allowPrivate });
+  // 请求未显式带 provider 时，按服务端当前选中的厂商处理
+  const resolveProvider = (body) => {
+    const id = body?.provider || activeProviderId(getConfig());
+    if (!PROVIDERS[id]) throw error("未知的厂商配置");
+    return id;
+  };
+  const requireProviderKey = (providerId) => {
+    const meta = PROVIDERS[providerId];
+    if (!meta) throw error("未知的厂商配置");
+    const settings = providerSettings(getConfig(), providerId);
+    if (!settings.apiKey) throw error(`请先配置 ${meta.label} 的 API Key`, 401);
+    if (meta.auth === "kling-jwt" && !settings.secretKey)
+      throw error("请先配置可灵的 Secret Key", 401);
+    return settings;
+  };
   const jobs = new JobManager({
     store,
     provider,
@@ -264,14 +283,25 @@ export function installPlatform(
       source: "storyboard",
     };
   }
-  app.get("/api/capabilities", (_req, res) =>
-    res.json({ models: CAPABILITIES, checkedAt: "2026-12-01" }),
-  );
+  app.get("/api/capabilities", (_req, res) => {
+    const id = activeProviderId(getConfig());
+    res.json({
+      provider: id,
+      models: capabilitiesFor(id, getConfig()),
+      providers: PROVIDERS,
+      checkedAt: "2026-12-01",
+    });
+  });
   app.post(
     "/api/videos",
     asyncRoute(async (req, res) => {
-      if (!getConfig().apiKey) throw error("请先配置 API Key", 401);
-      const payload = validateVideo(req.body, getConfig().model);
+      const providerId = resolveProvider(req.body);
+      const settings = requireProviderKey(providerId);
+      const payload = validateVideo(req.body, {
+        model: settings.model,
+        provider: providerId,
+        capabilities: capabilitiesFor(providerId, getConfig()),
+      });
       const job = jobs.create("video", payload, {
         idempotencyKey:
           req.headers["idempotency-key"] || req.body.idempotencyKey,
@@ -297,8 +327,13 @@ export function installPlatform(
   app.post(
     "/api/images",
     asyncRoute(async (req, res) => {
-      if (!getConfig().apiKey) throw error("请先配置 API Key", 401);
-      const payload = validateImage(req.body);
+      const providerId = resolveProvider(req.body);
+      const settings = requireProviderKey(providerId);
+      const payload = validateImage(req.body, {
+        model: settings.imageModel,
+        provider: providerId,
+        imageModels: imageModelsFor(providerId, getConfig()),
+      });
       const job = jobs.create("image", payload, {
         idempotencyKey:
           req.headers["idempotency-key"] || req.body.idempotencyKey,
@@ -315,12 +350,19 @@ export function installPlatform(
   app.post(
     "/api/batches",
     asyncRoute(async (req, res) => {
-      if (!getConfig().apiKey) throw error("请先配置 API Key", 401);
       if (!Array.isArray(req.body.items)) throw error("缺少镜头列表");
-      const items = req.body.items.map((i) => ({
-        payload: validateVideo(i.request, getConfig().model),
-        context: contextFor(i),
-      }));
+      const items = req.body.items.map((i) => {
+        const providerId = resolveProvider(i.request);
+        const settings = requireProviderKey(providerId);
+        return {
+          payload: validateVideo(i.request, {
+            model: settings.model,
+            provider: providerId,
+            capabilities: capabilitiesFor(providerId, getConfig()),
+          }),
+          context: contextFor(i),
+        };
+      });
       const batch = jobs.batch(items, {
         idempotencyKey:
           req.headers["idempotency-key"] || req.body.idempotencyKey,
@@ -658,7 +700,7 @@ export function installPlatform(
         if (b.publicAssetBase) await resolvePublic(b.publicAssetBase);
         cfg.publicAssetBase = String(b.publicAssetBase).replace(/\/+$/, "");
       }
-      writeConfig(cfg);
+      await writeConfig(cfg);
       res.json({ ok: true });
     }),
   );

@@ -1,13 +1,17 @@
 {
   "name": "cine-studio",
   "version": "1.0.0",
-  "description": "CineStudio · 多厂商视频生成工作台 — 文生视频 / 图生视频 / 多图视频 / 关键帧动画 + 分镜脚本",
+  "description": "CineStudio · 基于 go-admin 控制面的多厂商视频生成工作台 — 文生视频 / 图生视频 / 多图视频 / 关键帧动画 + 分镜脚本",
   "type": "module",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js",
-    "dev": "node --watch server.js",
+    "start": "node scripts/backend.mjs start",
+    "start:legacy": "node server.js",
+    "dev": "node scripts/backend.mjs start",
+    "dev:engine": "node --watch server.js",
+    "build:backend": "node scripts/backend.mjs build",
     "test": "node --test tests/*.test.mjs",
+    "test:backend": "node scripts/backend.mjs test",
     "verify:cast": "node tools/verify-cast.mjs",
     "test:browser": "node tests/browser-smoke.mjs"
   },

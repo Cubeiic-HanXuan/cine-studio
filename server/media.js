@@ -260,6 +260,7 @@ export class MediaStore {
     try {
       const upstream = await safeFetch(url, {
         allowPrivate: this.allowPrivate,
+        headers: options.headers || {},
         maxBytes:
           options.kind === "image" ? 32 * 1024 * 1024 : 512 * 1024 * 1024,
       });

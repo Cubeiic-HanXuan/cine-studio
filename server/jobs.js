@@ -113,7 +113,8 @@ export class JobManager {
           });
         return existing;
       }
-      const estimatedCents = kind === "video" ? estimateVideo(payload) : null;
+      const estimatedCents =
+        kind === "video" ? estimateVideo(payload, this.getConfig()) : null;
       if (
         budgetCents !== undefined &&
         budgetCents !== null &&
@@ -153,7 +154,10 @@ export class JobManager {
         idempotencyKey,
         estimatedCents,
         costStatus: "estimated",
-        providerBaseUrl: this.getConfig().baseUrl,
+        provider: payload.provider || "agnes",
+        providerBaseUrl:
+          this.getConfig().providers?.[payload.provider || "agnes"]?.baseUrl ||
+          this.getConfig().baseUrl,
         createdAt: Date.now(),
         nextRunAt: 0,
         attempts: 0,
@@ -172,13 +176,11 @@ export class JobManager {
     )
       throw Object.assign(new Error("批次请求标识无效"), { status: 400 });
     return this.store.transaction(() => {
-      const quote = items.reduce(
-        (sum, i) =>
-          sum === null || estimateVideo(i.payload) === null
-            ? null
-            : sum + estimateVideo(i.payload),
-        0,
-      );
+      const capConfig = this.getConfig();
+      const quote = items.reduce((sum, i) => {
+        const estimate = estimateVideo(i.payload, capConfig);
+        return sum === null || estimate === null ? null : sum + estimate;
+      }, 0);
       if (budgetCents != null && (quote === null || quote > budgetCents))
         throw Object.assign(new Error("批次预计费用未知或超过预算"), {
           status: 409,
@@ -299,8 +301,8 @@ export class JobManager {
         }
         const data =
           job.kind === "image"
-            ? await this.provider.createImage(prepared, job.providerBaseUrl)
-            : await this.provider.createVideo(prepared, job.providerBaseUrl);
+            ? await this.provider.createImage(prepared, job.providerBaseUrl, job.provider)
+            : await this.provider.createVideo(prepared, job.providerBaseUrl, job.provider);
         if (job.kind === "video") {
           const id = data.video_id || data.id || data.task_id;
           if (!id) throw new Error("供应商未返回任务 ID，请核对受理结果");
@@ -341,6 +343,8 @@ export class JobManager {
           job.providerId,
           job.payload.model,
           job.providerBaseUrl,
+          job.provider,
+          job.payload.mode,
         );
         const status = String(data.status || "").toLowerCase();
         const output = extractUrl(data);
@@ -392,7 +396,11 @@ export class JobManager {
         };
         const asset = job.outputFile
           ? await this.media.ingest(job.outputFile, options)
-          : await this.media.download(job.outputUrl, options);
+          : await this.media.download(job.outputUrl, {
+              ...options,
+              // OpenAI / Veo 的成片地址需要带鉴权头下载
+              headers: this.provider.outputHeaders?.(job) || {},
+            });
         if (job.outputFile) {
           await fs.rm(job.outputFile, { force: true });
           delete job.outputFile;
@@ -480,6 +488,7 @@ export class JobManager {
           model: task.model || "agnes-video-2.5",
         },
         context,
+        provider: "agnes",
         providerBaseUrl: this.getConfig().baseUrl,
         createdAt: task.createdAt || Date.now(),
         nextRunAt: 0,

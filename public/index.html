@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>CineStudio · 视频 & 图片生成</title>
   <meta name="description" content="CineStudio · 多厂商视频/图片生成工作台：文生视频、图生视频、多图视频、关键帧动画、分镜脚本、文生图、图生图。" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230a0714'/%3E%3Ccircle cx='16' cy='16' r='9.5' stroke='%23a78bfa' stroke-width='1.8' fill='none'/%3E%3Ccircle cx='16' cy='16' r='3.4' fill='%23ec4899'/%3E%3C/svg%3E" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,300;9..144,400;9..144,500;9..144,600&family=Inter:wght@300;400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet" />
@@ -13,8 +14,7 @@
 <body>
   <!-- 氛围背景 -->
   <div class="ambient" aria-hidden="true">
-    <div class="ambient__glow ambient__glow--a"></div>
-    <div class="ambient__glow ambient__glow--b"></div>
+    <!-- 光晕已合并进 .ambient 的静态背景，不再用独立图层做无限动画 -->
     <div class="grain"></div>
   </div>
 
@@ -39,6 +39,7 @@
         <div class="model-switch" id="modelSwitch">
           <button class="model-badge model-badge--btn" id="modelBtn" type="button"
             title="点击切换模型" aria-haspopup="listbox" aria-expanded="false">
+            <span id="modelProvider" class="model-badge__provider"></span>
             <span id="modelName">agnes-video-2.5</span>
             <svg class="model-badge__chevron" viewBox="0 0 24 24" fill="none" aria-hidden="true">
               <path d="M6 9.5l6 6 6-6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
@@ -57,9 +58,10 @@
     <!-- 视图切换 -->
     <nav class="views reveal" role="tablist" aria-label="视图切换">
       <button class="view-tab is-active" data-view="single" role="tab" aria-selected="true">单镜生成</button>
-      <button class="view-tab" data-view="images" role="tab" aria-selected="false">图片生成</button>
-      <button class="view-tab" data-view="characters" role="tab" aria-selected="false">角色库</button>
+      <button class="view-tab" data-view="board" role="tab" aria-selected="false">分镜画布 <span class="view-tab__new">NEW</span></button>
       <button class="view-tab" data-view="storyboard" role="tab" aria-selected="false">分镜脚本</button>
+      <button class="view-tab" data-view="characters" role="tab" aria-selected="false">角色库</button>
+      <button class="view-tab" data-view="images" role="tab" aria-selected="false">图片生成</button>
       <button class="view-tab" data-view="videos" role="tab" aria-selected="false">已生成视频</button>
       <button class="view-tab" data-view="production" role="tab" aria-selected="false">制作台 <span class="view-tab__new">NEW</span></button>
     </nav>
@@ -326,6 +328,88 @@
       <div class="char-list" id="charList"></div>
     </section>
 
+    <!-- ============================== 分镜画布 ============================== -->
+    <section class="board" id="boardView" hidden aria-label="分镜画布">
+      <div class="board__bar reveal">
+        <div class="board__bar-group">
+          <label class="sb-label" for="boardProjectSelect">剧本</label>
+          <select id="boardProjectSelect" class="sb-select"></select>
+          <span class="board__stats" id="boardStats"></span>
+        </div>
+
+        <div class="board__bar-group">
+          <button class="btn btn--ghost" id="boardAddShot" type="button">＋ 镜头</button>
+          <button class="btn btn--ghost" id="boardAddScene" type="button">＋ 场次</button>
+          <span class="board__sep" aria-hidden="true"></span>
+          <button class="btn btn--ghost" id="boardLayoutTimeline" type="button" title="按镜号从左到右排布">时间线</button>
+          <button class="btn btn--ghost" id="boardLayoutGrid" type="button" title="规则网格排布">网格布局</button>
+          <button class="btn btn--ghost" id="boardLayoutScenes" type="button" title="按场次分行排布">按场次</button>
+        </div>
+
+        <div class="board__bar-group board__bar-group--right">
+          <label class="board__toggle" title="按镜号顺序自动显示箭头（只表示叙事先后，不是可编辑连线；调整镜头顺序箭头会跟着变）"><input type="checkbox" id="boardFlow" />箭头</label>
+          <label class="board__toggle" title="把景别/机位/运镜/光线/色调注入 prompt；关闭则只发画面描述"><input type="checkbox" id="boardCameraInject" />镜头</label>
+          <label class="board__toggle" title="拖动时吸附 8px 网格"><input type="checkbox" id="boardSnap" />吸附</label>
+          <label class="board__toggle" title="显示画布网格"><input type="checkbox" id="boardGrid" />网格</label>
+          <button class="btn btn--ghost" id="boardAnimatic" type="button" title="按镜号连续播放，检查节奏">预演</button>
+          <button class="btn btn--ghost" id="boardCsv" type="button">CSV</button>
+          <button class="btn btn--ghost" id="boardSheet" type="button">分镜册</button>
+        </div>
+      </div>
+
+      <div class="board__body">
+        <div class="board__stage" id="boardStage">
+          <div class="board__viewport" id="boardViewport" tabindex="0" aria-label="分镜画布，可拖拽移动，滚轮平移，Ctrl 加滚轮缩放">
+            <div class="board__world" id="boardWorld">
+              <svg class="board__edges" id="boardEdges" aria-hidden="true"></svg>
+              <div class="board__nodes" id="boardNodes"></div>
+            </div>
+            <div class="board__marquee" id="boardMarquee" hidden></div>
+            <div class="board__empty" id="boardEmpty" hidden>
+              <div class="board__empty-art" aria-hidden="true">
+                <svg viewBox="0 0 64 64" fill="none"><rect x="6" y="10" width="22" height="16" rx="3" stroke="currentColor" stroke-width="1.6"/><rect x="36" y="10" width="22" height="16" rx="3" stroke="currentColor" stroke-width="1.6"/><rect x="21" y="38" width="22" height="16" rx="3" stroke="currentColor" stroke-width="1.6"/><path d="M28 18h8M32 26v12" stroke="currentColor" stroke-width="1.3" stroke-dasharray="3 3"/></svg>
+              </div>
+              <p class="empty__title">画布还是空的</p>
+              <p class="empty__sub">双击空白处新建镜头，或点「＋ 镜头」把分镜摆上来</p>
+            </div>
+          </div>
+
+          <div class="board__overlay">
+            <div class="board__zoom">
+              <button id="boardZoomOut" type="button" title="缩小">−</button>
+              <button id="boardZoomFit" type="button" title="适应画面（F）">适应</button>
+              <span id="boardZoomLabel">100%</span>
+              <button id="boardZoomIn" type="button" title="放大">＋</button>
+            </div>
+            <canvas class="board__minimap" id="boardMinimap" width="200" height="132" title="点击跳转到该位置"></canvas>
+            <div class="board__hint" id="boardHint"></div>
+            <button class="board__help board__max" id="boardMaxBtn" type="button" title="最大化画布" aria-pressed="false">
+              <svg class="icon-max" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <svg class="icon-min" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 9h5V4M20 9h-5V4M4 15h5v5M20 15h-5v5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+            <button class="board__help" id="boardHelpBtn" type="button" title="画布操作与快捷键" aria-haspopup="dialog" aria-expanded="false" aria-controls="boardHelpPop">?</button>
+            <div class="board__help-pop" id="boardHelpPop" hidden role="dialog" aria-label="画布操作与快捷键">
+              <h4>画布操作</h4>
+              <p>拖拽移动 · 框选 · 滚轮平移 · <b>Ctrl/⌘ + 滚轮</b> 缩放 · 空格拖拽平移 · 双击空白新建镜头</p>
+              <p>镜头之间的箭头按镜号顺序自动生成，只表示叙事先后；可在工具栏用「箭头」开关隐藏。</p>
+              <h4>快捷键</h4>
+              <div class="board__keys">
+                <span><kbd>Ctrl/⌘ Z</kbd>撤销</span>
+                <span><kbd>Shift Ctrl/⌘ Z</kbd>重做</span>
+                <span><kbd>Ctrl/⌘ D</kbd>复制镜头</span>
+                <span><kbd>Delete</kbd>删除</span>
+                <span><kbd>F</kbd>适应画面</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <aside class="board__inspector" id="boardInspector" aria-label="镜头检查器" hidden></aside>
+      </div>
+
+      <div class="board__filmstrip" id="boardFilmstrip" aria-label="镜头胶片条"></div>
+    </section>
+
     <!-- ============================== 分镜脚本 ============================== -->
     <section class="storyboard" id="storyboardView" hidden>
       <div class="sb-toolbar reveal">
@@ -357,9 +441,12 @@
         </div>
 
         <div class="sb-toolbar__group sb-toolbar__group--right">
+          <button class="btn btn--ghost" id="sbExportSheet" type="button" title="打开可打印的分镜册">分镜册</button>
+          <button class="btn btn--ghost" id="sbExportCsv" type="button" title="导出分镜表 CSV">CSV</button>
           <button class="btn btn--ghost" id="sbExport" type="button">导出 JSON</button>
           <button class="btn btn--ghost" id="sbImport" type="button">导入 JSON</button>
           <input type="file" id="sbImportFile" accept="application/json,.json" hidden />
+          <button class="btn btn--ghost" id="sbAddScene" type="button" title="新建场次后，可在镜头的「场次」下拉里选择">＋ 场次</button>
           <button class="btn btn--ghost" id="sbAddShot" type="button">＋ 添加镜头</button>
           <button class="btn btn--primary" id="sbBatchGenerate" type="button">
             <span class="btn__idle"><svg viewBox="0 0 24 24" fill="none"><path d="M8 5.5v13l10-6.5-10-6.5Z" fill="currentColor"/></svg>一键批量生成</span>
@@ -410,17 +497,114 @@
     <div class="modal__card">
       <button class="modal__close" data-close aria-label="关闭">✕</button>
       <h3 id="settingsTitle">连接设置</h3>
-      <p class="modal__desc">API Key 仅保存在本机服务器（data/config.json），不会写入前端代码或发送到第三方。</p>
+      <p class="modal__desc">API Key 仅保存在本机服务器（data/config.json），不会写入前端代码或发送到第三方。不同厂商各自保存一套配置。</p>
 
-      <label class="field__label" for="apiKey">Agnes API Key</label>
+      <label class="field__label" for="providerSelect">AI 厂商</label>
+      <select id="providerSelect" class="sb-select settings-select"></select>
+      <p class="modal__note" id="providerNote"></p>
+
+      <label class="field__label" for="apiKey">API Key</label>
       <div class="key-row">
         <input type="password" id="apiKey" placeholder="sk-…" autocomplete="off" />
         <button class="tool-btn" id="toggleKey" type="button" title="显示/隐藏">显示</button>
       </div>
-      <p class="modal__note">从 <a href="https://agnes-ai.cn" target="_blank" rel="noreferrer">Agnes AI 平台</a> 获取。也可通过环境变量 <code>AGNES_API_KEY</code> 注入。</p>
+      <div id="secretRow" hidden>
+        <label class="field__label" for="secretKey">Secret Key（可灵 JWT 签名用）</label>
+        <input type="password" id="secretKey" placeholder="Secret Key" autocomplete="off" />
+      </div>
+      <p class="modal__note" id="providerKeyNote"></p>
 
       <label class="field__label" for="baseUrl">Base URL</label>
-      <input type="text" id="baseUrl" placeholder="https://api.agnes-ai.cn/v1" />
+      <input type="text" id="baseUrl" placeholder="https://…" />
+
+      <label class="field__label" for="modelSelect">默认模型</label>
+      <select id="modelSelect" class="sb-select settings-select"></select>
+
+      <div class="custom-models" id="customModels">
+        <div class="custom-models__head">
+          <div>
+            <div class="field__label">自定义模型</div>
+            <p class="modal__note" id="customModelsNote">
+              列表里没有的模型可在这里声明能力；与内置模型同名时会覆盖内置能力。
+            </p>
+          </div>
+          <button class="tool-btn custom-models__add" id="addCustomModelBtn" type="button">＋ 添加</button>
+        </div>
+        <div class="custom-model-list" id="customModelList"></div>
+        <form class="custom-model-form" id="customModelForm" hidden novalidate>
+          <div class="custom-model-form__title" id="customModelFormTitle">添加自定义模型</div>
+          <div class="custom-model-form__grid">
+            <div class="custom-field">
+              <label class="field__label" for="cmId">模型 ID <b>*</b></label>
+              <input type="text" id="cmId" placeholder="例如 happywan" autocomplete="off" />
+            </div>
+            <div class="custom-field">
+              <label class="field__label" for="cmLabel">显示名称</label>
+              <input type="text" id="cmLabel" placeholder="留空使用模型 ID" autocomplete="off" />
+            </div>
+            <div class="custom-field">
+              <label class="field__label" for="cmKind">类型</label>
+              <select id="cmKind" class="sb-select">
+                <option value="video">视频模型</option>
+                <option value="image">图片模型</option>
+              </select>
+            </div>
+            <div class="custom-field">
+              <label class="field__label" for="cmPrice">参考单价（元/秒）</label>
+              <input type="number" id="cmPrice" min="0" step="0.01" placeholder="留空表示费用未知" />
+            </div>
+          </div>
+          <div id="cmVideoFields" class="custom-model-form__section">
+            <div class="field__label">支持的生成模式 <b>*</b></div>
+            <div class="custom-checks" id="cmModes">
+              <label class="custom-check"><input type="checkbox" id="cmModeText" value="text" checked /> 文生视频</label>
+              <label class="custom-check"><input type="checkbox" id="cmModeKeyframe" value="keyframe" /> 首尾帧</label>
+              <label class="custom-check"><input type="checkbox" id="cmModeReference" value="reference" /> 参考素材</label>
+            </div>
+            <div class="custom-model-form__grid">
+              <div class="custom-field">
+                <label class="field__label" for="cmSizes">分辨率 <b>*</b></label>
+                <input type="text" id="cmSizes" placeholder="720P, 1080P" />
+              </div>
+              <div class="custom-field">
+                <label class="field__label" for="cmSeconds">时长（秒） <b>*</b></label>
+                <input type="text" id="cmSeconds" placeholder="5, 10 或 2-45" />
+              </div>
+            </div>
+            <div class="field__label">画幅</div>
+            <div class="custom-checks" id="cmRatios"></div>
+            <div class="custom-model-form__grid custom-model-form__grid--limits">
+              <div class="custom-field">
+                <label class="field__label" for="cmMaxImages">参考图上限</label>
+                <input type="number" id="cmMaxImages" min="0" max="200" step="1" value="0" />
+              </div>
+              <div class="custom-field">
+                <label class="field__label" for="cmMaxAudios">参考音频上限</label>
+                <input type="number" id="cmMaxAudios" min="0" max="200" step="1" value="0" />
+              </div>
+              <div class="custom-field">
+                <label class="field__label" for="cmMaxVideos">参考视频上限</label>
+                <input type="number" id="cmMaxVideos" min="0" max="200" step="1" value="0" />
+              </div>
+            </div>
+            <div class="custom-checks">
+              <label class="custom-check"><input type="checkbox" id="cmSupportsSeed" /> 支持随机种子</label>
+              <label class="custom-check"><input type="checkbox" id="cmRequiresFirstFrame" /> 关键帧模式必须有首帧</label>
+            </div>
+            <p class="modal__note">
+              能力须按厂商文档填写：留空分辨率/时长或与厂商不符时，校验会拦截或由上游报错。
+            </p>
+          </div>
+          <p class="modal__note" id="cmImageNote" hidden>
+            图片模型只需要模型 ID 与显示名称；能力沿用该厂商现有的图片适配器（Agnes / OpenAI）。
+          </p>
+          <p class="custom-model-form__error" id="cmError" hidden></p>
+          <div class="custom-model-form__actions">
+            <button class="btn btn--ghost" id="cmCancelBtn" type="button">取消</button>
+            <button class="btn btn--primary" id="cmSaveBtn" type="submit">保存自定义模型</button>
+          </div>
+        </form>
+      </div>
 
       <label class="field__label" for="videoDir">视频存储目录（本地磁盘）</label>
       <input type="text" id="videoDir" placeholder="留空默认 videos/；自定义目录须位于批准的数据根目录" />

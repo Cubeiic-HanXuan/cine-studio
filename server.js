@@ -1,10 +1,11 @@
-// CineStudio — 本地服务
+// CineStudio — Node 媒体引擎（默认由 go-admin Go 控制面以 worker 模式启动）
 // 作用：
-//   1. 托管前端页面
-//   2. 保管 API Key（绝不下发给浏览器），代发创建 / 查询请求
-//   3. 把用户上传的图片 / 音频 / 视频转存到可公开访问的图床，拿到 Agnes 所需的公开 URL
+//   1. 供应商适配、上传下载、FFmpeg、任务调度与领域数据持久化
+//   2. 保管运行时 API Key（绝不下发给浏览器），代发创建 / 查询请求
+//   3. 把用户上传的图片 / 音频 / 视频转存到可公开访问的图床，拿到供应商所需的公开 URL
 //
-// 运行：npm install && npm start  →  http://localhost:8787
+// worker 模式：CINE_WORKER_MODE=1，配置由 Go 控制面注入，不读写明文 config.json。
+// 独立运行（旧入口）：pnpm start:legacy → http://localhost:8787
 
 import express from "express";
 import fs from "node:fs";
@@ -13,7 +14,15 @@ import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { installPlatform } from "./server/platform.js";
 import { resolvePublic } from "./server/network.js";
-import { CAPABILITIES } from "./server/providers.js";
+import {
+  PROVIDERS,
+  providerSettings,
+  activeProviderId,
+  capabilitiesFor,
+  imageModelsFor,
+  customModelsFor,
+  normalizeCustomModel,
+} from "./server/providers.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = process.env.PORT || 8787;
@@ -23,16 +32,20 @@ const CONFIG_FILE = path.join(DATA_DIR, "config.json");
 const BIBLE_FILE = path.join(__dirname, "tools", "shot-bible.json");
 // 参考图本地落盘目录（图床 URL 会过期，二进制存这里才能永久保留）
 const ASSETS_DIR = path.join(DATA_DIR, "assets");
+// go-admin 控制面模式：Node 只作为回环媒体引擎运行，配置由 Go 加密落库并通过
+// 内部接口注入；不再读写明文 config.json。
+const WORKER_MODE = process.env.CINE_WORKER_MODE === "1";
+const WORKER_TOKEN = process.env.CINE_WORKER_TOKEN || "";
+const CONTROL_URL = (process.env.CINE_CONTROL_URL || "").replace(/\/+$/, "");
+let runtimeConfig = {};
 
-const DEFAULT_BASE_URL = "https://api.agnes-ai.cn/v1";
-const DEFAULT_MODEL = "agnes-video-2.5";
 // 图片生成默认模型（文档：https://www.agnes-ai.cn/zh-Hans/docs/agnes-image-20-flash）
-const DEFAULT_IMAGE_MODEL = "agnes-image-2.5-flash";
 
 // ---------------------------------------------------------------------------
 // 配置读写（API Key 只保存在服务器本地，不进入前端代码）
 // ---------------------------------------------------------------------------
 function readConfig() {
+  if (WORKER_MODE) return structuredClone(runtimeConfig);
   try {
     const raw = fs.readFileSync(CONFIG_FILE, "utf8");
     return JSON.parse(raw);
@@ -43,7 +56,25 @@ function readConfig() {
   }
 }
 
-function writeConfig(cfg) {
+async function writeConfig(cfg) {
+  if (WORKER_MODE) {
+    if (!CONTROL_URL || !WORKER_TOKEN)
+      throw new Error("worker 未配置控制面地址或访问 token");
+    const res = await fetch(CONTROL_URL + "/internal/worker/config", {
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Cine-Worker-Token": WORKER_TOKEN,
+      },
+      body: JSON.stringify(cfg),
+      signal: AbortSignal.timeout(10000),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok)
+      throw new Error(data.error || `配置持久化失败 HTTP ${res.status}`);
+    runtimeConfig = structuredClone(cfg);
+    return;
+  }
   fs.mkdirSync(DATA_DIR, { recursive: true });
   const tmp = CONFIG_FILE + ".tmp";
   fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2), {
@@ -51,6 +82,35 @@ function writeConfig(cfg) {
     mode: 0o600,
   });
   fs.renameSync(tmp, CONFIG_FILE);
+}
+
+async function loadWorkerConfig() {
+  if (!WORKER_TOKEN || !CONTROL_URL)
+    throw new Error("worker 模式需要 CINE_WORKER_TOKEN 与 CINE_CONTROL_URL");
+  let lastErr = null;
+  for (let attempt = 0; attempt < 80; attempt++) {
+    try {
+      const res = await fetch(CONTROL_URL + "/internal/worker/config", {
+        headers: { "X-Cine-Worker-Token": WORKER_TOKEN },
+        signal: AbortSignal.timeout(3000),
+      });
+      if (!res.ok) {
+        lastErr = new Error(`控制面配置读取失败 HTTP ${res.status}`);
+      } else {
+        const cfg = await res.json();
+        if (!cfg || typeof cfg !== "object" || Array.isArray(cfg))
+          throw new Error("控制面返回的配置格式无效");
+        runtimeConfig = cfg;
+        return;
+      }
+    } catch (err) {
+      lastErr = err;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  throw new Error(
+    "无法从 go-admin 控制面加载配置：" + (lastErr?.message || "未知错误"),
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -147,22 +207,26 @@ function normalizeCharacter(input, existing) {
   };
 }
 
+// 当前厂商的最终配置（环境变量 > 厂商配置 > 旧版顶层字段 > 默认值）
+function activeSettings() {
+  const cfg = readConfig();
+  const id = activeProviderId(cfg);
+  return { cfg, id, settings: providerSettings(cfg, id) };
+}
 function getApiKey() {
-  return process.env.AGNES_API_KEY || readConfig().apiKey || "";
+  return activeSettings().settings.apiKey;
 }
-
 function getBaseUrl() {
-  return process.env.AGNES_BASE_URL || readConfig().baseUrl || DEFAULT_BASE_URL;
+  return activeSettings().settings.baseUrl;
 }
-
-// 模型可动态切换：环境变量 > data/config.json 的 model 字段 > 默认值
 function getModel() {
-  return process.env.AGNES_MODEL || readConfig().model || DEFAULT_MODEL;
+  return activeSettings().settings.model;
 }
-
-// 查询接口不在 /v1 下：https://api.agnes-ai.cn/agnesapi
-function getQueryOrigin() {
-  return getBaseUrl().replace(/\/v1\/?$/, "");
+// 所有厂商的最终配置，供平台层按任务所属厂商派发
+function allProviderSettings(cfg = readConfig()) {
+  const out = {};
+  for (const id of Object.keys(PROVIDERS)) out[id] = providerSettings(cfg, id);
+  return out;
 }
 
 function maskKey(key) {
@@ -197,7 +261,23 @@ function getImageDir() {
 // ---------------------------------------------------------------------------
 // Express 应用
 // ---------------------------------------------------------------------------
+if (WORKER_MODE) await loadWorkerConfig();
 const app = express();
+if (WORKER_MODE) {
+  app.use((req, res, next) => {
+    const supplied = crypto
+      .createHash("sha256")
+      .update(String(req.headers["x-cine-worker-token"] || ""))
+      .digest();
+    const expected = crypto
+      .createHash("sha256")
+      .update(WORKER_TOKEN)
+      .digest();
+    if (!WORKER_TOKEN || !crypto.timingSafeEqual(supplied, expected))
+      return res.status(401).json({ error: "worker access denied" });
+    next();
+  });
+}
 if (process.env.CINE_TRUST_PROXY === "loopback")
   app.set("trust proxy", "loopback");
 app.use(express.json({ limit: "4mb" }));
@@ -205,14 +285,23 @@ const platform = installPlatform(app, {
   dataDir: DATA_DIR,
   root: __dirname,
   port: PORT,
-  getConfig: () => ({
-    ...readConfig(),
-    apiKey: getApiKey(),
-    baseUrl: getBaseUrl(),
-    model: getModel(),
-    speechKey: process.env.AZURE_SPEECH_KEY || readConfig().speechKey,
-    speechRegion: process.env.AZURE_SPEECH_REGION || readConfig().speechRegion,
-  }),
+  getConfig: () => {
+    const cfg = readConfig();
+    const id = activeProviderId(cfg);
+    const providers = allProviderSettings(cfg);
+    const active = providers[id];
+    return {
+      ...cfg,
+      provider: id,
+      providers,
+      apiKey: active.apiKey,
+      baseUrl: active.baseUrl,
+      model: active.model,
+      imageModel: active.imageModel,
+      speechKey: process.env.AZURE_SPEECH_KEY || cfg.speechKey,
+      speechRegion: process.env.AZURE_SPEECH_REGION || cfg.speechRegion,
+    };
+  },
   getStoredConfig: readConfig,
   writeConfig,
   getVideoDir,
@@ -414,46 +503,126 @@ async function pushToImageHosts(file) {
 // 设置
 // ---------------------------------------------------------------------------
 app.get("/api/settings", (_req, res) => {
-  const key = getApiKey();
+  const cfg = readConfig();
+  const id = activeProviderId(cfg);
+  const providers = Object.keys(PROVIDERS).map((pid) => {
+    const meta = PROVIDERS[pid];
+    const settings = providerSettings(cfg, pid);
+    const capabilities = capabilitiesFor(pid, cfg);
+    const imageModels = imageModelsFor(pid, cfg);
+    return {
+      id: pid,
+      label: meta.label,
+      short: meta.short || meta.label,
+      auth: meta.auth,
+      verified: !!meta.verified,
+      note: meta.note || "",
+      docs: meta.docs || "",
+      needsSecret: meta.auth === "kling-jwt",
+      configured:
+        !!settings.apiKey && (meta.auth !== "kling-jwt" || !!settings.secretKey),
+      apiKeyMasked: maskKey(settings.apiKey),
+      secretKeyMasked: maskKey(settings.secretKey),
+      baseUrl: settings.baseUrl,
+      defaultBaseUrl: meta.defaultBaseUrl,
+      model: settings.model,
+      defaultModel: meta.defaultModel,
+      imageModel: settings.imageModel,
+      defaultImageModel: meta.defaultImageModel || "",
+      models: Object.keys(capabilities),
+      capabilities,
+      customModels: customModelsFor(cfg, pid),
+      builtinModels: Object.keys(meta.models),
+      supportedModes: meta.supportedModes || ["text"],
+      imageModels,
+    };
+  });
+  const active = providers.find((p) => p.id === id) || providers[0];
   res.json({
-    configured: !!key,
-    apiKeyMasked: maskKey(key),
-    baseUrl: getBaseUrl(),
-    model: getModel(),
-    defaultModel: DEFAULT_MODEL,
+    configured: active.configured,
+    provider: id,
+    providerLabel: PROVIDERS[id].label,
+    apiKeyMasked: active.apiKeyMasked,
+    secretKeyMasked: active.secretKeyMasked,
+    baseUrl: active.baseUrl,
+    model: active.model,
+    imageModel: active.imageModel,
+    defaultModel: active.defaultModel,
     videoDir: getVideoDir(),
+    providers,
   });
 });
 
 app.post("/api/settings", async (req, res, next) => {
   try {
     const cfg = readConfig();
+    const requested = req.body.provider;
+    if (requested !== undefined && !PROVIDERS[requested])
+      throw Object.assign(new Error("未知的厂商配置"), { status: 400 });
+    const id = requested || activeProviderId(cfg);
+    const meta = PROVIDERS[id];
+    cfg.providers ||= {};
+    const profile = (cfg.providers[id] ||= {});
     if (typeof req.body.apiKey === "string" && req.body.apiKey.trim()) {
-      cfg.apiKey = req.body.apiKey.trim();
+      profile.apiKey = req.body.apiKey.trim();
+    }
+    if (typeof req.body.secretKey === "string") {
+      const secret = req.body.secretKey.trim();
+      if (secret) profile.secretKey = secret;
+      else delete profile.secretKey;
     }
     if (typeof req.body.baseUrl === "string" && req.body.baseUrl.trim()) {
+      const url = req.body.baseUrl.trim();
       if (
         process.env.NODE_ENV !== "test" &&
-        new URL(req.body.baseUrl).protocol !== "https:"
+        new URL(url).protocol !== "https:"
       )
         throw Object.assign(new Error("生成服务连接必须使用 HTTPS"), {
           status: 400,
         });
-      await resolvePublic(req.body.baseUrl, {
-        allowPrivate:
-          process.env.NODE_ENV === "test" &&
-          process.env.CINE_TEST_ALLOW_PRIVATE === "1",
-      });
-      cfg.baseUrl = req.body.baseUrl.replace(/\/+$/, "");
+      // 厂商内置默认地址是常量，不做 DNS 预检（离线/内网环境下也能保存设置）；
+      // 只有用户自定义的地址才验证可达性与 SSRF 边界。
+      if (url.replace(/\/+$/, "") !== meta.defaultBaseUrl)
+        await resolvePublic(url, {
+          allowPrivate:
+            process.env.NODE_ENV === "test" &&
+            process.env.CINE_TEST_ALLOW_PRIVATE === "1",
+        });
+      profile.baseUrl = url.replace(/\/+$/, "");
     }
+    const availableModels = capabilitiesFor(id, cfg);
+    const availableImageModels = imageModelsFor(id, cfg);
     if (typeof req.body.model === "string") {
       const m = req.body.model.trim();
-      if (m) cfg.model = m;
-      else delete cfg.model; // 留空恢复默认模型
+      if (!m) delete profile.model; // 留空恢复默认模型
+      else {
+        if (!availableModels[m])
+          throw Object.assign(
+            new Error(
+              `${meta.label} 不支持模型「${m}」，可用：${Object.keys(availableModels).join(" / ")}`,
+            ),
+            { status: 400 },
+          );
+        profile.model = m;
+      }
     }
+    if (typeof req.body.imageModel === "string") {
+      const m = req.body.imageModel.trim();
+      if (!m) delete profile.imageModel;
+      else if (!availableImageModels.includes(m))
+        throw Object.assign(
+          new Error(`${meta.label} 不支持图片模型「${m}」`),
+          { status: 400 },
+        );
+      else profile.imageModel = m;
+    }
+    // 显式指定了 provider 即切换当前使用的厂商
+    if (requested) cfg.provider = requested;
     if (typeof req.body.videoDir === "string") {
       const d = req.body.videoDir.trim();
-      if (d) {
+      // 表单每次都会回传当前目录；与生效值一致时不做校验也不写入，
+      // 否则在 VIDEO_DIR 指向批准根目录之外的环境里连改个 API Key 都会失败。
+      if (d && path.resolve(d) !== getVideoDir()) {
         const root = path.resolve(
           process.env.CINE_MEDIA_ROOT || path.join(__dirname, "videos"),
         );
@@ -464,20 +633,112 @@ app.post("/api/settings", async (req, res, next) => {
             { status: 400 },
           );
         cfg.videoDir = target;
-      } else delete cfg.videoDir; // 留空恢复默认
+      } else if (!d) delete cfg.videoDir; // 留空恢复默认
     }
-    writeConfig(cfg);
+    await writeConfig(cfg);
     res.json({ ok: true });
   } catch (err) {
     next(err);
   }
 });
 
-app.post("/api/settings/clear", (_req, res) => {
-  const cfg = readConfig();
-  delete cfg.apiKey;
-  writeConfig(cfg);
-  res.json({ ok: true });
+// 自定义模型：单个增删，避免用整表覆盖产生并发冲突。
+// POST /api/settings/custom-models  body = { provider, ...模型定义 }
+//   - 带 cloneFrom 时从已有模型（内置或自定义）复制能力，只换 ID/名称（顶栏快捷新增）
+//   - 带 use: true 时同时把该模型设为该厂商的默认视频模型
+app.post("/api/settings/custom-models", async (req, res, next) => {
+  try {
+    const cfg = readConfig();
+    const body = req.body || {};
+    const providerId = body.provider || activeProviderId(cfg);
+    const meta = PROVIDERS[providerId];
+    if (!meta)
+      throw Object.assign(new Error("未知的厂商配置"), { status: 400 });
+    let input = body;
+    if (body.cloneFrom) {
+      const source = capabilitiesFor(providerId, cfg)[String(body.cloneFrom)];
+      if (!source)
+        throw Object.assign(
+          new Error(`来源模型「${body.cloneFrom}」不存在`),
+          { status: 400 },
+        );
+      const { id: _id, kind: _kind, ...caps } = source;
+      input = {
+        ...caps,
+        id: body.id,
+        label: body.label || body.id,
+        kind: "video",
+      };
+    }
+    const model = normalizeCustomModel(providerId, input);
+    if (body.use && model.kind === "image")
+      throw Object.assign(new Error("图片模型不能设为默认视频模型"), {
+        status: 400,
+      });
+    const list = customModelsFor(cfg, providerId).filter(
+      (m) => m.id !== model.id,
+    );
+    list.push(model);
+    cfg.customModels ||= {};
+    cfg.customModels[providerId] = list;
+    if (body.use) {
+      cfg.provider = providerId;
+      cfg.providers ||= {};
+      cfg.providers[providerId] ||= {};
+      cfg.providers[providerId].model = model.id;
+    }
+    await writeConfig(cfg);
+    res.json({ ok: true, customModels: list });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.delete("/api/settings/custom-models/:provider/:id", async (req, res, next) => {
+  try {
+    const cfg = readConfig();
+    const providerId = req.params.provider;
+    if (!PROVIDERS[providerId])
+      throw Object.assign(new Error("未知的厂商配置"), { status: 400 });
+    const list = customModelsFor(cfg, providerId);
+    const nextList = list.filter((m) => m.id !== req.params.id);
+    if (nextList.length === list.length)
+      throw Object.assign(new Error("自定义模型不存在"), { status: 404 });
+    if (nextList.length) cfg.customModels[providerId] = nextList;
+    else {
+      delete cfg.customModels[providerId];
+      if (!Object.keys(cfg.customModels).length) delete cfg.customModels;
+    }
+    const profile = cfg.providers?.[providerId];
+    // 覆盖内置模型时，删掉自定义声明后内置模型仍然有效，不要清掉已选中的默认模型。
+    if (profile?.model === req.params.id && !PROVIDERS[providerId].models[req.params.id])
+      delete profile.model;
+    if (
+      profile?.imageModel === req.params.id &&
+      !(PROVIDERS[providerId].imageModels || []).includes(req.params.id)
+    )
+      delete profile.imageModel;
+    await writeConfig(cfg);
+    res.json({ ok: true, customModels: nextList });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post("/api/settings/clear", async (_req, res, next) => {
+  try {
+    const cfg = readConfig();
+    const id = activeProviderId(cfg);
+    if (cfg.providers?.[id]) {
+      delete cfg.providers[id].apiKey;
+      delete cfg.providers[id].secretKey;
+    }
+    if (id === "agnes") delete cfg.apiKey;
+    await writeConfig(cfg);
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -615,10 +876,28 @@ app.post("/api/characters/import-bible", (_req, res) => {
   }
 });
 
-// 模型切换仅列出已有能力适配器，避免把不兼容模型当成可直接替换的字符串。
-app.get("/api/models", (_req, res) =>
-  res.json({ models: Object.keys(CAPABILITIES), source: "validated-adapters" }),
-);
+// 模型切换仅列出已有能力适配器的模型；前端按厂商分组展示
+app.get("/api/models", (_req, res) => {
+  const cfg = readConfig();
+  const id = activeProviderId(cfg);
+  const meta = PROVIDERS[id];
+  const capabilities = capabilitiesFor(id, cfg);
+  res.json({
+    provider: id,
+    providerLabel: meta.label,
+    models: Object.keys(capabilities),
+    imageModels: imageModelsFor(id, cfg),
+    imageModel: providerSettings(cfg, id).imageModel,
+    capabilities,
+    providers: Object.keys(PROVIDERS).map((pid) => ({
+      id: pid,
+      label: PROVIDERS[pid].label,
+      models: Object.keys(capabilitiesFor(pid, cfg)),
+      imageModels: imageModelsFor(pid, cfg),
+    })),
+    source: "validated-adapters",
+  });
+});
 
 app.use((err, _req, res, _next) => {
   if (res.headersSent) return res.end();

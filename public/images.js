@@ -263,7 +263,14 @@ function collectImgRequest() {
   const prompt = imgPromptEl.value.trim();
   if (!prompt) return { error: "请先填写画面描述" };
 
-  const body = { prompt, size: imgSize, model: imgModelSel.value || IMG_DEFAULT_MODEL };
+  if (window.CineModels && window.CineModels.imageModels().length === 0)
+    return { error: "当前厂商不支持图片生成，请在设置中切换到支持图片的厂商" };
+  const body = {
+    provider: window.CineModels?.provider?.() || "agnes",
+    prompt,
+    size: imgSize,
+    model: imgModelSel.value || window.CineModels?.imageModel?.() || IMG_DEFAULT_MODEL,
+  };
 
   if (imgMode === "image") {
     if (imgRefs.some((x) => x.status === "uploading")) return { error: "参考图仍在上传中，请稍候" };
@@ -521,6 +528,7 @@ $("#imgClearDoneBtn").addEventListener("click", () => {
 });
 
 function initImages() {
+  window.CineModels?.refreshImageModels?.();
   updateImgPromptCount();
   setImgMode("text");
   loadImgTasks();

@@ -10,10 +10,15 @@
 const DEFAULT_MODEL = "agnes-video-2.5";
 let currentModel = DEFAULT_MODEL; // 当前模型：顶栏下拉切换，持久化在服务端 config.json
 let modelList = [DEFAULT_MODEL]; // 可选模型列表（/api/models 动态拉取 + 自定义）
+let activeProvider = "agnes"; // 当前厂商
+let providerLabel = "Agnes AI";
+let providerData = []; // /api/settings 返回的厂商列表
+let modelCaps = {}; // 当前厂商的模型能力（来自 /api/models 的 capabilities）
+let imageModelList = [];
+let currentImageModel = "";
 const STORAGE_KEY = "agnes.studio.tasks.v1";
 const POLL_MS = 1500;
 
-const PRICE = { "720P": 0.15, "1080P": 0.25, "2K": 0.35 };
 
 // Agnes Video 2.5 只有三个 API mode：text / keyframe / reference，没有独立的图生视频模式。
 // 所以界面上的「图生视频」和「关键帧动画」都发 mode:"keyframe"，只是带的媒体字段不同。
@@ -34,7 +39,7 @@ const MODES = {
     apiMode: "keyframe",
     media: "image",
     slots: ["image"],
-    hint: "上传一张图片作为视频的<b>真实首帧</b>，描述从该画面开始的运动与运镜。Agnes 2.5 没有单独的图生视频模式，这里发的是 <b>keyframe</b> 且只带 <b>first_frame</b>。",
+    hint: "上传一张图片作为视频的<b>真实首帧</b>，描述从该画面开始的运动与运镜。这里发的是 <b>keyframe</b> 且只带 <b>first_frame</b>。",
   },
   multi: {
     key: "multi",
@@ -107,8 +112,29 @@ function activeMedia(mode = currentMode) {
   });
 }
 
-// flash 系列模型能力受限：仅 720P、不支持视频参考、参考图片最多 5 张
+// 模型能力统一来自服务端 /api/models 的 capabilities；取不到时回退到旧的 flash 判断
+function capsFor(model = currentModel) {
+  return modelCaps[model] || null;
+}
+function maxRefImages() {
+  const c = capsFor();
+  return c ? (c.maxImages ?? 0) : 8;
+}
+function maxRefVideos() {
+  const c = capsFor();
+  return c ? (c.maxVideos ?? 0) : 1;
+}
+function maxRefAudios() {
+  const c = capsFor();
+  return c ? (c.maxAudios ?? 0) : 3;
+}
+function modelSupportsMode(apiMode) {
+  const c = capsFor();
+  return !c || c.modes.includes(apiMode);
+}
 function isFlashModel() {
+  const c = capsFor();
+  if (c) return c.maxVideos === 0;
   return /flash/i.test(currentModel || "");
 }
 
@@ -143,8 +169,35 @@ const videoDirInput = $("#videoDir");
 const modelSwitch = $("#modelSwitch");
 const modelBtn = $("#modelBtn");
 const modelNameEl = $("#modelName");
+const modelProviderEl = $("#modelProvider");
 const modelMenu = $("#modelMenu");
+const providerSelect = $("#providerSelect");
+const secretRow = $("#secretRow");
+const secretKeyInput = $("#secretKey");
+const providerNote = $("#providerNote");
+const providerKeyNote = $("#providerKeyNote");
+const modelSelect = $("#modelSelect");
 const toastStack = $("#toastStack");
+const addCustomModelBtn = $("#addCustomModelBtn");
+const customModelList = $("#customModelList");
+const customModelForm = $("#customModelForm");
+const customModelFormTitle = $("#customModelFormTitle");
+const cmId = $("#cmId");
+const cmLabel = $("#cmLabel");
+const cmKind = $("#cmKind");
+const cmPrice = $("#cmPrice");
+const cmVideoFields = $("#cmVideoFields");
+const cmModes = $("#cmModes");
+const cmSizes = $("#cmSizes");
+const cmSeconds = $("#cmSeconds");
+const cmRatios = $("#cmRatios");
+const cmMaxImages = $("#cmMaxImages");
+const cmMaxAudios = $("#cmMaxAudios");
+const cmMaxVideos = $("#cmMaxVideos");
+const cmSupportsSeed = $("#cmSupportsSeed");
+const cmRequiresFirstFrame = $("#cmRequiresFirstFrame");
+const cmImageNote = $("#cmImageNote");
+const cmError = $("#cmError");
 
 // ---------------------------------------------------------------------------
 // 工具
@@ -355,50 +408,131 @@ function renderRatios() {
 // ---------------------------------------------------------------------------
 // 不同模型支持的分辨率不同：agnes-video-2.5-flash 等 flash 系列仅支持 720P
 function allowedSizes(model) {
+  const caps = modelCaps[model] || (model === currentModel ? capsFor() : null);
+  if (caps?.sizes?.length) return caps.sizes;
   return /flash/i.test(model || "") ? ["720P"] : ["720P", "1080P", "2K"];
+}
+
+// 按当前模型的 seconds 能力调整时长滑杆，长视频模型（如 Seedance 30 秒）才能选到上限
+function applySecondsAvailability() {
+  const secs = (capsFor()?.seconds || []).map(Number).filter(Number.isFinite);
+  const min = secs.length ? Math.min(...secs) : 4;
+  const max = secs.length ? Math.max(...secs) : 12;
+  secondsEl.min = String(min);
+  secondsEl.max = String(max);
+  const value = Math.min(max, Math.max(min, Number(secondsEl.value) || min));
+  secondsEl.value = String(value);
+  // 时长刻度也随模型范围更新（Seedance 30 秒 / HappyWan 45 秒 / 自定义模型）
+  const ticks = [...document.querySelectorAll(".range-ticks span")];
+  if (ticks.length) {
+    if (max === min) ticks.forEach((t, i) => (t.textContent = i === 0 ? String(min) : ""));
+    else
+      ticks.forEach((t, i) => {
+        t.textContent = String(Math.round(min + ((max - min) * i) / (ticks.length - 1)));
+      });
+  }
+  updateSlider();
+}
+
+// 当前模型不支持的生成模式直接禁用，避免选了再被服务端拒绝
+function applyModeAvailability() {
+  const caps = capsFor();
+  if (!caps || !Array.isArray(caps.modes)) return;
+  document.querySelectorAll("#singleView .mode").forEach((b) => {
+    const m = MODES[b.dataset.mode];
+    if (!m) return;
+    const ok = caps.modes.includes(m.apiMode);
+    b.disabled = !ok;
+    b.title = ok ? "" : "当前模型不支持此模式";
+  });
+  if (!caps.modes.includes(MODES[currentMode].apiMode)) {
+    const next = Object.keys(MODES).find((k) =>
+      caps.modes.includes(MODES[k].apiMode),
+    );
+    if (next) setMode(next);
+  }
+}
+
+// 分辨率按钮原来写死 720P/1080P/2K；自定义模型和 HappyWan 等会出现 480P/4K/1K，
+// 所以按当前模型的能力动态重建，而不是只禁用写死的三个按钮。
+function renderSizeButtons(allowed) {
+  const caps = capsFor();
+  const signature = allowed.join("|") + "::" + JSON.stringify(caps?.priceCents || null);
+  if (sizeSeg.dataset.signature === signature) return;
+  sizeSeg.dataset.signature = signature;
+  sizeSeg.innerHTML = "";
+  allowed.forEach((size) => {
+    const b = el("button");
+    b.type = "button";
+    b.dataset.size = size;
+    const strong = el("b");
+    strong.textContent = size;
+    b.appendChild(strong);
+    const price = caps?.priceCents?.[size];
+    if (price !== undefined && price !== null) {
+      const small = el("small");
+      small.textContent = `¥${(price / 100).toFixed(2)}/秒`;
+      b.appendChild(small);
+    }
+    b.addEventListener("click", () => {
+      if (b.disabled) return;
+      currentSize = size;
+      sizeSeg.querySelectorAll("button").forEach((x) => x.classList.toggle("is-active", x === b));
+      updateCost();
+    });
+    sizeSeg.appendChild(b);
+  });
+}
+
+function renderStoryboardSizes(allowed) {
+  const sbSizeEl = document.getElementById("sbSize");
+  if (!sbSizeEl) return;
+  const signature = allowed.join("|");
+  if (sbSizeEl.dataset.signature !== signature) {
+    const previous = sbSizeEl.value;
+    sbSizeEl.dataset.signature = signature;
+    sbSizeEl.innerHTML = "";
+    allowed.forEach((size) => {
+      const option = el("option");
+      option.value = size;
+      option.textContent = size;
+      sbSizeEl.appendChild(option);
+    });
+    if (allowed.includes(previous)) sbSizeEl.value = previous;
+  }
+  if (!allowed.includes(sbSizeEl.value)) {
+    sbSizeEl.value = allowed[0];
+    sbSizeEl.dispatchEvent(new Event("change"));
+  }
 }
 
 // 按当前模型刷新所有分辨率选择控件（主表单 seg + 分镜脚本下拉）的可用状态
 function applySizeAvailability() {
   const allowed = allowedSizes(currentModel);
-
-  // 主表单：禁用不支持的分辨率按钮；若当前选中项被禁用则回退到 720P
+  if (!allowed.length) return;
   if (!allowed.includes(currentSize)) currentSize = allowed[0];
+  renderSizeButtons(allowed);
   sizeSeg.querySelectorAll("button").forEach((b) => {
     const ok = allowed.includes(b.dataset.size);
     b.disabled = !ok;
     b.classList.toggle("is-active", b.dataset.size === currentSize);
   });
-
-  // 分镜脚本：同步禁用下拉选项；若当前值被禁用则回退到 720P 并触发持久化
-  const sbSizeEl = document.getElementById("sbSize");
-  if (sbSizeEl) {
-    [...sbSizeEl.options].forEach((o) => { o.disabled = !allowed.includes(o.value); });
-    if (!allowed.includes(sbSizeEl.value)) {
-      sbSizeEl.value = allowed[0];
-      sbSizeEl.dispatchEvent(new Event("change"));
-    }
-  }
+  renderStoryboardSizes(allowed);
 
   // 模型能力影响参考素材区（flash 不支持视频参考）与引用角标，一并刷新
   renderMedia();
   renderChips();
 
+  applySecondsAvailability();
+  applyModeAvailability();
   updateCost();
 }
 
-sizeSeg.querySelectorAll("button").forEach((b) => {
-  b.addEventListener("click", () => {
-    if (b.disabled) return;
-    currentSize = b.dataset.size;
-    sizeSeg.querySelectorAll("button").forEach((x) => x.classList.toggle("is-active", x === b));
-    updateCost();
-  });
-});
-
 function updateSlider() {
   const v = +secondsEl.value;
-  const pct = ((v - +secondsEl.min) / (+secondsEl.max - +secondsEl.min)) * 100;
+  const min = +secondsEl.min;
+  const max = +secondsEl.max;
+  const pct = max === min ? 100 : ((v - min) / (max - min)) * 100;
   secondsEl.style.setProperty("--fill", pct + "%");
   secondsVal.textContent = v + " 秒";
 }
@@ -406,8 +540,12 @@ secondsEl.addEventListener("input", () => { updateSlider(); updateCost(); });
 
 function updateCost() {
   const sec = +secondsEl.value;
-  if (isFlashModel() || (currentMode === "multi" && media.video.length)) { costLine.textContent = "费用待核对 · 按实际模型和参考视频计费"; return; }
-  const cost = sec * PRICE[currentSize];
+  const rate = capsFor()?.priceCents?.[currentSize];
+  if (!rate || (currentMode === "multi" && media.video.length)) {
+    costLine.textContent = "费用待核对 · 按实际模型和参考视频计费";
+    return;
+  }
+  const cost = sec * (rate / 100);
   costLine.innerHTML = `预估 <b>¥${cost.toFixed(2)}</b> · ${sec} 秒 ${currentSize} · ${currentRatio}`;
 }
 
@@ -429,7 +567,7 @@ function mediaFields(mode = currentMode) {
   } else if (mode === "multi") {
     if (media.multi.length) f.push(`images×${media.multi.length}`);
     if (media.audio.length) f.push(`audios×${media.audio.length}`);
-    if (media.video.length && !isFlashModel()) f.push(`videos×${media.video.length}`);
+    if (media.video.length && maxRefVideos() > 0) f.push(`videos×${media.video.length}`);
     if (!f.length) f.push("images / audios / videos（至少一类，待添加）");
   }
   return f;
@@ -584,7 +722,7 @@ function renderMedia() {
   } else if (m.media === "multi") {
     mediaZone.appendChild(makeThumbSection({
       title: "参考图片",
-      hint: "提示词用 &lt;Picture N&gt; 引用" + (isFlashModel() ? " · flash 最多 5 张" : ""),
+      hint: "提示词用 &lt;Picture N&gt; 引用" + (maxRefImages() ? ` · 最多 ${maxRefImages()} 张` : ""),
       target: "multi",
       items: media.multi,
       refPrefix: "Picture",
@@ -600,9 +738,9 @@ function renderMedia() {
       dropTitle: "添加参考音频",
       dropSub: "可多个 · MP3 / WAV / M4A",
     }));
-    if (isFlashModel()) {
+    if (maxRefVideos() === 0) {
       const note = el("div", "media-flash-note");
-      note.textContent = "当前 flash 模型不支持视频参考，切换到标准模型 agnes-video-2.5 即可使用。";
+      note.textContent = `当前模型（${currentModel}）不支持视频参考，切换到支持视频参考的模型即可使用。`;
       mediaZone.appendChild(note);
     } else {
       mediaZone.appendChild(makeVideoSection());
@@ -752,7 +890,7 @@ function renderChips() {
   if (currentMode !== "multi") return;
   media.multi.forEach((it, i) => addChip(`<Picture ${i + 1}>`, it.name));
   media.audio.forEach((it, i) => addChip(`<Audio ${i + 1}>`, it.name));
-  if (!isFlashModel()) media.video.forEach((it, i) => addChip(`<Video ${i + 1}>`, it.name));
+  if (maxRefVideos() > 0) media.video.forEach((it, i) => addChip(`<Video ${i + 1}>`, it.name));
 }
 
 async function addFile(target, file) {
@@ -1153,7 +1291,10 @@ function collectRequest() {
   const prompt = promptEl.value.trim();
   if (!prompt) return { error: "请先填写画面描述" };
 
+  if (!modelSupportsMode(m.apiMode))
+    return { error: `${providerLabel} 的 ${currentModel} 不支持当前生成模式，请切换模型` };
   const body = {
+    provider: activeProvider,
     prompt,
     seconds: String(+secondsEl.value),
     size: currentSize,
@@ -1182,10 +1323,17 @@ function collectRequest() {
     // reference 模式：图片 / 音频 / 视频三类参考素材，至少一类非空
     const all = [...media.multi, ...media.audio, ...media.video];
     if (all.some((x) => x.status === "error")) return { error: "存在上传失败的素材，请移除后重试" };
-    if (isFlashModel() && media.video.length)
-      return { error: "当前 flash 模型不支持视频参考，请移除视频或切换为标准模型" };
-    if (isFlashModel() && media.multi.length > 5)
-      return { error: "flash 模型参考图片最多 5 张，请移除多余的图片" };
+    if (media.video.length > maxRefVideos())
+      return {
+        error:
+          maxRefVideos() === 0
+            ? "当前模型不支持视频参考，请移除视频或切换模型"
+            : `当前模型参考视频最多 ${maxRefVideos()} 个，请移除多余的视频`,
+      };
+    if (media.multi.length > maxRefImages())
+      return { error: `当前模型参考图片最多 ${maxRefImages()} 张，请移除多余的图片` };
+    if (media.audio.length > maxRefAudios())
+      return { error: `当前模型参考音频最多 ${maxRefAudios()} 个，请移除多余的音频` };
 
     const imgs = media.multi.map((x) => x.url);
     const auds = media.audio.map((x) => x.url);
@@ -1415,7 +1563,7 @@ $("#seedRandom").addEventListener("click", () => {
 function renderModelMenu() {
   modelMenu.innerHTML = "";
   const title = el("div", "model-menu__title");
-  title.textContent = "选择模型";
+  title.textContent = "选择模型 · " + providerLabel;
   modelMenu.appendChild(title);
 
   // 确保当前使用的模型始终出现在列表里
@@ -1443,24 +1591,54 @@ function renderModelMenu() {
 
   modelMenu.appendChild(el("div", "model-menu__divider"));
 
-  // 自定义模型：直接输入模型名使用
+  // 自定义模型：新 ID 先沿用当前模型的能力声明，再切换（随后可在设置里编辑）
   const row = el("div", "model-menu__custom");
   const input = el("input");
   input.type = "text";
-  input.placeholder = "自定义模型名称…";
-  input.setAttribute("aria-label", "自定义模型名称");
+  input.placeholder = "新模型 ID（沿用当前模型能力）…";
+  input.setAttribute("aria-label", "自定义模型 ID");
   const ok = el("button", "tool-btn");
   ok.type = "button";
   ok.textContent = "使用";
-  const applyCustom = () => {
+  const applyCustom = async () => {
     const v = input.value.trim();
     if (!v) {
-      toast("请输入模型名称", "err", 2000);
+      toast("请输入模型 ID", "err", 2000);
       return;
     }
     closeModelMenu();
-    if (!modelList.includes(v)) modelList.push(v);
-    switchModel(v);
+    if (modelList.includes(v)) {
+      switchModel(v);
+      return;
+    }
+    if (!/^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,79}$/.test(v)) {
+      toast("模型 ID 须为 1–80 位字母、数字或 . _ : / @ + -（不能有空格）", "err", 4200);
+      return;
+    }
+    const source = currentModel;
+    try {
+      const res = await fetch("/api/settings/custom-models", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider: activeProvider,
+          id: v,
+          cloneFrom: source,
+          use: true,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "添加自定义模型失败");
+      toast(
+        `已添加自定义模型 ${v}（能力沿用 ${source}），可在设置中调整`,
+        "ok",
+        5200,
+      );
+      await loadSettings();
+      await loadModels();
+    } catch (e) {
+      toast(e.message || "添加自定义模型失败", "err", 4200);
+    }
   };
   ok.addEventListener("click", applyCustom);
   input.addEventListener("keydown", (e) => {
@@ -1513,25 +1691,37 @@ async function switchModel(m) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ model: m }),
     });
-    if (!res.ok) throw new Error();
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || "模型切换失败");
     applySizeAvailability(); // 切换模型后刷新分辨率可用状态
     toast("模型已切换为 " + m, "ok", 2400);
-  } catch {
+  } catch (e) {
     currentModel = prev;
     modelNameEl.textContent = prev;
-    toast("模型切换失败", "err");
+    toast(e.message || "模型切换失败", "err");
   }
 }
 
-// 从服务端拉取可选模型列表（上游 /models 代理，失败时回退当前模型）
+// 从服务端拉取当前厂商的模型与能力（失败时回退当前模型）
 async function loadModels() {
   try {
     const res = await fetch("/api/models");
     const data = await res.json();
+    if (data.provider) activeProvider = data.provider;
+    if (data.providerLabel) providerLabel = data.providerLabel;
+    if (data.capabilities) modelCaps = data.capabilities;
+    if (Array.isArray(data.imageModels)) imageModelList = data.imageModels;
+    if (typeof data.imageModel === "string" && data.imageModel) currentImageModel = data.imageModel;
     if (Array.isArray(data.models) && data.models.length) {
       modelList = [...new Set([currentModel, ...data.models])];
       if (!modelMenu.hidden) renderModelMenu();
     }
+    if (modelProviderEl) {
+      modelProviderEl.textContent = providerLabel;
+      modelProviderEl.title = "当前厂商：" + providerLabel;
+    }
+    applySizeAvailability();
+    refreshImageModels();
   } catch {
     // 拉取失败：保留下拉里的现有项与自定义入口
   }
@@ -1545,18 +1735,440 @@ async function loadSettings() {
     const res = await fetch("/api/settings");
     const data = await res.json();
     applyStatus(data);
-    baseUrlInput.value = data.baseUrl || "";
+    providerData = data.providers || [];
+    activeProvider = data.provider || "agnes";
+    providerLabel = data.providerLabel || "Agnes AI";
+    currentImageModel = data.imageModel || "";
     videoDirInput.value = data.videoDir || "";
     currentModel = data.model || DEFAULT_MODEL;
     modelNameEl.textContent = currentModel;
+    if (modelProviderEl) {
+      modelProviderEl.textContent = providerLabel;
+      modelProviderEl.title = "当前厂商：" + providerLabel;
+    }
     applySizeAvailability(); // 按持久化的模型初始化分辨率可用状态
-    apiKeyInput.placeholder = data.configured
-      ? "已配置 " + data.apiKeyMasked + "（留空保持不变）"
-      : "sk-…";
+    renderProviderSelect(activeProvider);
+    refreshImageModels();
   } catch {
     applyStatus({ configured: false });
   }
 }
+
+// ---- 厂商设置面板 ----
+function renderProviderSelect(activeId) {
+  if (!providerSelect) return;
+  providerSelect.innerHTML = "";
+  providerData.forEach((p) => {
+    const opt = el("option");
+    opt.value = p.id;
+    opt.textContent = p.label + (p.configured ? "" : " · 未配置") + (p.verified ? "" : " · 实验性");
+    providerSelect.appendChild(opt);
+  });
+  providerSelect.value = activeId || activeProvider;
+  fillProviderFields(providerSelect.value);
+}
+
+function fillProviderFields(id) {
+  const p = providerData.find((x) => x.id === id);
+  if (!p) return;
+  apiKeyInput.value = "";
+  apiKeyInput.placeholder = p.configured
+    ? "已配置 " + p.apiKeyMasked + "（留空保持不变）"
+    : p.needsSecret
+      ? "Access Key"
+      : "sk-…";
+  baseUrlInput.value = p.baseUrl || "";
+  baseUrlInput.placeholder = p.defaultBaseUrl || "";
+  if (secretRow) secretRow.hidden = !p.needsSecret;
+  if (secretKeyInput) {
+    secretKeyInput.value = "";
+    secretKeyInput.placeholder = p.secretKeyMasked
+      ? "已配置 " + p.secretKeyMasked + "（留空保持不变）"
+      : "Secret Key";
+  }
+  if (providerNote) {
+    const parts = [];
+    if (p.note) parts.push(p.note);
+    if (p.docs) parts.push("文档：" + p.docs);
+    providerNote.textContent = parts.join(" ");
+  }
+  if (providerKeyNote) {
+    providerKeyNote.textContent = p.verified
+      ? "已通过验证的适配。"
+      : "实验性适配：字段映射按厂商公开文档实现，首次使用建议先用一条短任务验证。";
+  }
+  if (modelSelect) {
+    modelSelect.innerHTML = "";
+    const customIds = new Set((p.customModels || []).map((m) => m.id));
+    (p.models || []).forEach((m) => {
+      const opt = el("option");
+      opt.value = m;
+      opt.textContent = m + (customIds.has(m) ? " · 自定义" : "");
+      modelSelect.appendChild(opt);
+    });
+    modelSelect.value = (p.models || []).includes(p.model)
+      ? p.model
+      : p.defaultModel || (p.models || [])[0] || "";
+  }
+  closeCustomModelForm();
+  renderCustomModelList(p);
+}
+
+// ---- 自定义模型：列表 + 内联表单 ----
+const CUSTOM_MODE_LABELS = { text: "文生", keyframe: "首/尾帧", reference: "参考" };
+
+function summarizeCustomModel(caps) {
+  if (!caps) return "";
+  if ((caps.kind || "video") === "image") return "图片模型";
+  const parts = [];
+  if (Array.isArray(caps.modes))
+    parts.push(caps.modes.map((m) => CUSTOM_MODE_LABELS[m] || m).join(" / "));
+  if (caps.sizes?.length) parts.push(caps.sizes.join(" / "));
+  if (caps.seconds?.length)
+    parts.push(`${caps.seconds[0]}–${caps.seconds[caps.seconds.length - 1]} 秒`);
+  if (caps.maxImages || caps.maxAudios || caps.maxVideos) {
+    const refs = [];
+    if (caps.maxImages) refs.push(`图 ${caps.maxImages}`);
+    if (caps.maxAudios) refs.push(`音 ${caps.maxAudios}`);
+    if (caps.maxVideos) refs.push(`视频 ${caps.maxVideos}`);
+    parts.push("参考上限 " + refs.join("、"));
+  }
+  return parts.join(" · ");
+}
+
+function formatSecondsForInput(seconds) {
+  const nums = [...new Set((seconds || []).map(Number).filter(Number.isFinite))].sort(
+    (a, b) => a - b,
+  );
+  if (!nums.length) return "";
+  const parts = [];
+  let start = nums[0];
+  let prev = nums[0];
+  for (let i = 1; i < nums.length; i++) {
+    if (nums[i] === prev + 1) {
+      prev = nums[i];
+      continue;
+    }
+    parts.push(start === prev ? String(start) : `${start}-${prev}`);
+    start = prev = nums[i];
+  }
+  parts.push(start === prev ? String(start) : `${start}-${prev}`);
+  return parts.join(", ");
+}
+
+function parseSecondsForInput(text) {
+  const out = new Set();
+  const pieces = String(text || "").split(/[,，\s]+/).filter(Boolean);
+  if (!pieces.length) throw new Error("请填写时长，例如 5, 10 或 2-45");
+  for (const piece of pieces) {
+    const range = /^(\d+)\s*[-–~]\s*(\d+)$/.exec(piece);
+    if (range) {
+      let a = Number(range[1]);
+      let b = Number(range[2]);
+      if (a > b) [a, b] = [b, a];
+      if (a < 1 || b > 600) throw new Error("时长须在 1–600 秒之间");
+      if (b - a > 500) throw new Error("时长区间过大");
+      for (let n = a; n <= b; n++) out.add(n);
+    } else if (/^\d+$/.test(piece)) {
+      const n = Number(piece);
+      if (n < 1 || n > 600) throw new Error("时长须在 1–600 秒之间");
+      out.add(n);
+    } else {
+      throw new Error(`无法识别的时长：${piece}`);
+    }
+  }
+  return [...out].sort((a, b) => a - b).map(String);
+}
+
+function renderCustomRatioChecks(selected = RATIOS.map((r) => r.value)) {
+  if (!cmRatios) return;
+  cmRatios.innerHTML = "";
+  RATIOS.forEach((r) => {
+    const label = el("label", "custom-check");
+    const input = el("input");
+    input.type = "checkbox";
+    input.value = r.value;
+    input.checked = selected.includes(r.value);
+    const text = el("span");
+    text.textContent = `${r.value} ${r.label}`;
+    label.append(input, text);
+    cmRatios.appendChild(label);
+  });
+}
+
+function toggleCustomModelKind() {
+  const image = cmKind?.value === "image";
+  if (cmVideoFields) cmVideoFields.hidden = image;
+  if (cmImageNote) cmImageNote.hidden = !image;
+  if (cmPrice) cmPrice.closest(".custom-field").hidden = image;
+}
+
+function showCustomModelError(message) {
+  if (!cmError) return;
+  cmError.textContent = message;
+  cmError.hidden = !message;
+}
+
+function closeCustomModelForm() {
+  if (customModelForm) customModelForm.hidden = true;
+  showCustomModelError("");
+}
+
+function openCustomModelForm(p, model = null, templateId = null) {
+  if (!customModelForm) return;
+  const caps = model || (templateId ? p.capabilities?.[templateId] : null) || {
+    kind: "video",
+    modes: ["text"],
+    sizes: ["720P"],
+    seconds: ["5"],
+    aspectRatios: RATIOS.map((r) => r.value),
+    maxImages: 0,
+    maxAudios: 0,
+    maxVideos: 0,
+    supportsSeed: false,
+    requiresFirstFrame: false,
+  };
+  const kind = model ? (model.kind === "image" ? "image" : "video") : "video";
+  customModelFormTitle.textContent = model ? "编辑自定义模型" : "添加自定义模型";
+  showCustomModelError("");
+  cmId.value = model?.id || "";
+  cmId.disabled = !!model;
+  const label = model ? model.label || "" : "";
+  cmLabel.value = label && label !== model?.id ? label : "";
+  cmKind.value = kind;
+  cmKind.disabled = !!model;
+  const imageOption = cmKind.querySelector('option[value="image"]');
+  if (imageOption) imageOption.disabled = !(p.imageModels || []).length;
+  let price = "";
+  if (model?.priceCents) {
+    const first = Object.values(model.priceCents)[0];
+    if (Number.isFinite(Number(first))) price = String(Number(first) / 100);
+  }
+  cmPrice.value = price;
+  const supportedModes = p.supportedModes || ["text", "keyframe", "reference"];
+  cmModes.querySelectorAll('input[type="checkbox"]').forEach((input) => {
+    input.disabled = !supportedModes.includes(input.value);
+    input.checked = !input.disabled && (caps.modes || []).includes(input.value);
+  });
+  cmSizes.value = (caps.sizes || []).join(", ");
+  cmSeconds.value = formatSecondsForInput(caps.seconds);
+  renderCustomRatioChecks(
+    Array.isArray(caps.aspectRatios) && caps.aspectRatios.length
+      ? caps.aspectRatios
+      : RATIOS.map((r) => r.value),
+  );
+  cmMaxImages.value = String(caps.maxImages ?? 0);
+  cmMaxAudios.value = String(caps.maxAudios ?? 0);
+  cmMaxVideos.value = String(caps.maxVideos ?? 0);
+  cmSupportsSeed.checked = !!caps.supportsSeed;
+  cmRequiresFirstFrame.checked = !!caps.requiresFirstFrame;
+  toggleCustomModelKind();
+  customModelForm.hidden = false;
+  if (!model) cmId.focus();
+}
+
+function renderCustomModelList(p) {
+  if (!customModelList) return;
+  customModelList.innerHTML = "";
+  const list = p.customModels || [];
+  if (!list.length) {
+    const empty = el("div", "custom-model-empty");
+    empty.textContent = "暂无自定义模型。点「添加」，填入模型 ID 并按厂商文档声明能力。";
+    customModelList.appendChild(empty);
+    return;
+  }
+  list.forEach((m) => {
+    const row = el("div", "custom-model-item");
+    const main = el("div", "custom-model-item__main");
+    const name = el("div", "custom-model-item__name");
+    name.textContent = (m.label && m.label !== m.id ? m.label + " · " : "") + m.id;
+    const tag = el("small");
+    tag.textContent = (p.builtinModels || []).includes(m.id)
+      ? "覆盖内置"
+      : m.kind === "image"
+        ? "图片"
+        : "自定义";
+    name.appendChild(tag);
+    const meta = el("div", "custom-model-item__meta");
+    let summary = summarizeCustomModel(p.capabilities?.[m.id] || m);
+    if (m.priceCents) {
+      const first = Object.values(m.priceCents)[0];
+      if (Number.isFinite(Number(first)))
+        summary += ` · ¥${(Number(first) / 100).toFixed(2)}/秒`;
+    }
+    meta.textContent = summary;
+    main.append(name, meta);
+    const actions = el("div", "custom-model-item__actions");
+    const edit = el("button", "tool-btn");
+    edit.type = "button";
+    edit.textContent = "编辑";
+    edit.setAttribute("aria-label", "编辑自定义模型 " + m.id);
+    edit.addEventListener("click", () => openCustomModelForm(p, m));
+    const remove = el("button", "tool-btn");
+    remove.type = "button";
+    remove.textContent = "删除";
+    remove.setAttribute("aria-label", "删除自定义模型 " + m.id);
+    remove.addEventListener("click", () => deleteCustomModel(p, m));
+    actions.append(edit, remove);
+    row.append(main, actions);
+    customModelList.appendChild(row);
+  });
+}
+
+async function saveCustomModel() {
+  const p = providerData.find((x) => x.id === providerSelect?.value);
+  if (!p) return;
+  showCustomModelError("");
+  const id = cmId.value.trim();
+  if (!id) return showCustomModelError("请填写模型 ID");
+  const kind = cmKind.value;
+  const body = {
+    provider: p.id,
+    id,
+    kind,
+    label: cmLabel.value.trim() || id,
+  };
+  if (kind === "video") {
+    const modes = [...cmModes.querySelectorAll('input[type="checkbox"]:checked')].map(
+      (i) => i.value,
+    );
+    if (!modes.length) return showCustomModelError("请至少选择一种生成模式");
+    const sizes = [
+      ...new Set(
+        cmSizes.value
+          .split(/[,，\s]+/)
+          .map((s) => s.trim())
+          .filter(Boolean),
+      ),
+    ];
+    if (!sizes.length) return showCustomModelError("请填写至少一个分辨率，例如 720P");
+    let seconds;
+    try {
+      seconds = parseSecondsForInput(cmSeconds.value);
+    } catch (e) {
+      return showCustomModelError(e.message);
+    }
+    const aspectRatios = [
+      ...cmRatios.querySelectorAll('input[type="checkbox"]:checked'),
+    ].map((i) => i.value);
+    if (!aspectRatios.length) return showCustomModelError("请至少选择一个画幅");
+    const limit = (input, label) => {
+      const n = Number(input.value || 0);
+      if (!Number.isInteger(n) || n < 0 || n > 200)
+        throw new Error(`${label}须为 0–200 的整数`);
+      return n;
+    };
+    try {
+      Object.assign(body, {
+        modes,
+        sizes,
+        seconds,
+        aspectRatios,
+        maxImages: limit(cmMaxImages, "参考图上限"),
+        maxAudios: limit(cmMaxAudios, "参考音频上限"),
+        maxVideos: limit(cmMaxVideos, "参考视频上限"),
+        supportsSeed: cmSupportsSeed.checked,
+        requiresFirstFrame: cmRequiresFirstFrame.checked,
+      });
+    } catch (e) {
+      return showCustomModelError(e.message);
+    }
+    if (cmPrice.value.trim() !== "") {
+      const yuan = Number(cmPrice.value);
+      if (!Number.isFinite(yuan) || yuan < 0)
+        return showCustomModelError("参考单价须为非负数");
+      body.priceCents = Object.fromEntries(
+        sizes.map((s) => [s, Math.round(yuan * 100)]),
+      );
+    }
+  }
+  try {
+    const res = await fetch("/api/settings/custom-models", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || "保存自定义模型失败");
+    closeCustomModelForm();
+    toast("自定义模型已保存，点「保存」应用为默认模型", "ok");
+    await loadSettings();
+    if (providerSelect) {
+      providerSelect.value = p.id;
+      fillProviderFields(p.id);
+    }
+    if (modelSelect) modelSelect.value = id;
+    await loadModels();
+  } catch (e) {
+    showCustomModelError(e.message || "保存自定义模型失败");
+    toast(e.message || "保存自定义模型失败", "err");
+  }
+}
+
+async function deleteCustomModel(p, model) {
+  const ok = await openDialog({
+    title: "删除自定义模型",
+    message: `确定删除「${model.id}」吗？${p.builtinModels?.includes(model.id) ? "内置模型的原始能力声明会恢复。" : ""}`,
+    confirmText: "删除",
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    const res = await fetch(
+      `/api/settings/custom-models/${encodeURIComponent(p.id)}/${encodeURIComponent(model.id)}`,
+      { method: "DELETE" },
+    );
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || "删除失败");
+    toast("已删除自定义模型 " + model.id, "info");
+    await loadSettings();
+    if (providerSelect) {
+      providerSelect.value = p.id;
+      fillProviderFields(p.id);
+    }
+    await loadModels();
+  } catch (e) {
+    toast(e.message || "删除自定义模型失败", "err");
+  }
+}
+
+function refreshImageModels() {
+  const sel = document.getElementById("imgModel");
+  const btn = document.getElementById("imgGenerateBtn");
+  if (!sel) return;
+  const list = imageModelList.slice();
+  sel.innerHTML = "";
+  if (!list.length) {
+    const opt = el("option");
+    opt.value = "";
+    opt.textContent = "当前厂商不支持图片生成";
+    sel.appendChild(opt);
+    sel.disabled = true;
+    if (btn) btn.disabled = true;
+    return;
+  }
+  sel.disabled = false;
+  if (btn) btn.disabled = false;
+  list.forEach((m) => {
+    const opt = el("option");
+    opt.value = m;
+    opt.textContent = m;
+    sel.appendChild(opt);
+  });
+  sel.value = list.includes(currentImageModel) ? currentImageModel : list[0];
+  currentImageModel = sel.value;
+}
+
+// 供其它模块读取当前厂商/图片模型
+window.CineModels = {
+  provider: () => activeProvider,
+  providerLabel: () => providerLabel,
+  model: () => currentModel,
+  imageModel: () => currentImageModel || document.getElementById("imgModel")?.value || "",
+  imageModels: () => imageModelList.slice(),
+  caps: (m) => modelCaps[m] || null,
+  refreshImageModels,
+};
 
 function applyStatus(data) {
   statusBtn.classList.toggle("is-ok", !!data.configured);
@@ -1566,6 +2178,7 @@ function applyStatus(data) {
 
 function openSettings() {
   loadSettings();
+  loadModels();
   settingsModal.hidden = false;
   document.body.style.overflow = "hidden";
 }
@@ -1584,6 +2197,24 @@ document.addEventListener("keydown", (e) => {
   }
 });
 
+providerSelect?.addEventListener("change", () => fillProviderFields(providerSelect.value));
+
+addCustomModelBtn?.addEventListener("click", () => {
+  const p = providerData.find((x) => x.id === providerSelect?.value);
+  if (!p) return;
+  const templateId =
+    modelSelect?.value && p.capabilities?.[modelSelect.value]
+      ? modelSelect.value
+      : null;
+  openCustomModelForm(p, null, templateId);
+});
+cmKind?.addEventListener("change", toggleCustomModelKind);
+customModelForm?.addEventListener("submit", (e) => {
+  e.preventDefault();
+  saveCustomModel();
+});
+$("#cmCancelBtn")?.addEventListener("click", closeCustomModelForm);
+
 $("#toggleKey").addEventListener("click", () => {
   const isPw = apiKeyInput.type === "password";
   apiKeyInput.type = isPw ? "text" : "password";
@@ -1591,22 +2222,32 @@ $("#toggleKey").addEventListener("click", () => {
 });
 
 $("#saveSettingsBtn").addEventListener("click", async () => {
-  const payload = { baseUrl: baseUrlInput.value.trim() };
+  const providerId = providerSelect ? providerSelect.value : activeProvider;
+  const payload = {
+    provider: providerId,
+    baseUrl: baseUrlInput.value.trim(),
+    videoDir: videoDirInput.value.trim(),
+  };
   if (apiKeyInput.value.trim()) payload.apiKey = apiKeyInput.value.trim();
-  payload.videoDir = videoDirInput.value.trim();
+  if (secretRow && !secretRow.hidden && secretKeyInput.value.trim())
+    payload.secretKey = secretKeyInput.value.trim();
+  if (modelSelect && modelSelect.value) payload.model = modelSelect.value;
   try {
     const res = await fetch("/api/settings", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    if (!res.ok) throw new Error();
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || "保存失败");
     apiKeyInput.value = "";
+    if (secretKeyInput) secretKeyInput.value = "";
     toast("设置已保存", "ok");
     await loadSettings();
+    await loadModels();
     closeSettings();
-  } catch {
-    toast("保存失败", "err");
+  } catch (e) {
+    toast(e.message || "保存失败", "err");
   }
 });
 
@@ -1614,8 +2255,10 @@ $("#clearKeyBtn").addEventListener("click", async () => {
   try {
     await fetch("/api/settings/clear", { method: "POST" });
     apiKeyInput.value = "";
+    if (secretKeyInput) secretKeyInput.value = "";
     toast("密钥已清除", "info");
     await loadSettings();
+    await loadModels();
   } catch {
     toast("清除失败", "err");
   }
@@ -1633,7 +2276,7 @@ function init() {
   loadTasks();
   renderTasks();
   resumePolling();
-  loadSettings();
+  loadSettings().then(loadModels);
 }
 
 init();

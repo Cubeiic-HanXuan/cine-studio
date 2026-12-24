@@ -24,6 +24,7 @@
   banner.hidden = true;
   document.body.prepend(banner);
   const clone = (v) => JSON.parse(JSON.stringify(v));
+  let savingTimer = 0;
   const key = (c, v) =>
     c === "library" ? v.videoId || v.localFile || v.url || v.id : v.id;
   const parse = (name, fallback) => {
@@ -34,6 +35,8 @@
     }
   };
   function notify(message, bad = false) {
+    // 任何显式消息（包括“保存完成”的清空）都取消待显示的“正在保存…”
+    clearTimeout(savingTimer);
     banner.hidden = !message;
     banner.classList.toggle("is-error", bad);
     banner.replaceChildren();
@@ -85,6 +88,13 @@
       banner.append(retry);
     }
   }
+
+  // 常规保存通常几十毫秒就结束。立刻弹“正在保存”只会让界面闪一下，
+  // 所以延迟到真正卡住的保存时才提示；期间保存完成会被 notify("") 取消。
+  function notifySaving() {
+    clearTimeout(savingTimer);
+    savingTimer = setTimeout(() => notify("正在保存…"), 600);
+  }
   function journal() {
     try {
       localStorage.setItem(JOURNAL, JSON.stringify(pending));
@@ -114,77 +124,92 @@
     journal();
     if (blocked.has(c))
       notify("该集合存在版本冲突，请导出本地修改后重新加载并合并。", true);
-    else notify("正在保存…");
+    else notifySaving();
     clearTimeout(timers[c]);
     timers[c] = setTimeout(() => sync(c).catch(() => {}), 350);
   }
-  async function sync(c) {
-    if (running[c]) return running[c];
-    if (blocked.has(c)) throw new Error("存在版本冲突，请先处理本地修改");
-    if (!pending[c]) return;
-    running[c] = (async () => {
-      try {
-        if (!connected) throw new Error("尚未连接服务端，修改已保留在本地");
-        while (pending[c]) {
-          const snapshot = clone(cache[c]);
-          const before = new Map(
-            (baseline[c] || []).map((v) => [key(c, v), v]),
-          );
-          const after = new Map(snapshot.map((v) => [key(c, v), v]));
-          const operations = [];
-          for (const [id, value] of after)
-            if (
-              !before.has(id) ||
-              JSON.stringify(before.get(id)) !== JSON.stringify(value)
-            )
-              operations.push({ id, value, version: versions[c]?.[id] || 0 });
-          for (const [id] of before)
-            if (!after.has(id))
-              operations.push({
-                id,
-                delete: true,
-                version: versions[c]?.[id] || 0,
-              });
-          if (!operations.length) {
-            delete pending[c];
-            journal();
-            break;
-          }
-          // 单条项目更新，避免一次上传所有剧集。版本冲突不会重试覆盖。
-          for (const op of operations) {
-            const res = await fetch("/api/state/" + c, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ operations: [op] }),
-            });
-            const data = await res.json().catch(() => ({}));
-            if (!res.ok) {
-              if (res.status === 409) blocked.add(c);
-              throw new Error(data.error || `保存失败 HTTP ${res.status}`);
-            }
-            const result = data.results[0];
-            versions[c][op.id] = result.version;
-            baseline[c] = (baseline[c] || []).filter(
-              (v) => key(c, v) !== op.id,
-            );
-            if (!op.delete) baseline[c].push(op.value);
-            if (pending[c]) {
-              pending[c].baseline = clone(baseline[c]);
-              pending[c].versions = clone(versions[c]);
-              pending[c].value = clone(cache[c]);
-              journal();
-            }
-          }
-        }
-        if (!Object.keys(pending).length) notify("");
-      } catch (e) {
-        notify(e.message + "；未保存的修改已保留，请勿清理浏览器数据。", true);
-        throw e;
-      } finally {
-        delete running[c];
+  // 真正的同步循环。不管理 running[c]，交给 sync() 负责生命周期。
+  async function runSync(c) {
+    if (!connected) throw new Error("尚未连接服务端，修改已保留在本地");
+    while (pending[c]) {
+      const snapshot = clone(cache[c]);
+      const before = new Map((baseline[c] || []).map((v) => [key(c, v), v]));
+      const after = new Map(snapshot.map((v) => [key(c, v), v]));
+      const operations = [];
+      for (const [id, value] of after)
+        if (
+          !before.has(id) ||
+          JSON.stringify(before.get(id)) !== JSON.stringify(value)
+        )
+          operations.push({ id, value, version: versions[c]?.[id] || 0 });
+      for (const [id] of before)
+        if (!after.has(id))
+          operations.push({
+            id,
+            delete: true,
+            version: versions[c]?.[id] || 0,
+          });
+      if (!operations.length) {
+        delete pending[c];
+        journal();
+        break;
       }
-    })();
-    return running[c];
+      // 单条项目更新，避免一次上传所有剧集。版本冲突不会重试覆盖。
+      for (const op of operations) {
+        const res = await fetch("/api/state/" + c, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ operations: [op] }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          if (res.status === 409) blocked.add(c);
+          throw new Error(data.error || `保存失败 HTTP ${res.status}`);
+        }
+        const result = data.results[0];
+        versions[c][op.id] = result.version;
+        baseline[c] = (baseline[c] || []).filter(
+          (v) => key(c, v) !== op.id,
+        );
+        if (!op.delete) baseline[c].push(op.value);
+        if (pending[c]) {
+          pending[c].baseline = clone(baseline[c]);
+          pending[c].versions = clone(versions[c]);
+          pending[c].value = clone(cache[c]);
+          journal();
+        }
+      }
+    }
+    if (!Object.keys(pending).length) notify("");
+  }
+
+  function sync(c) {
+    if (running[c]) return running[c];
+    if (blocked.has(c))
+      return Promise.reject(new Error("存在版本冲突，请先处理本地修改"));
+    if (!pending[c]) return Promise.resolve();
+    // 关键：先登记 running[c] 再执行 runSync。
+    // 旧写法是 `running[c] = (async () => {...})()`：当本次同步没有 diff 时
+    // （例如定时轮询把相同的 tasks 又存了一遍），async 函数体不会命中任何 await，
+    // 会同步跑完并执行 finally 里的 `delete running[c]`，等它返回后赋值才发生，
+    // 于是 running[c] 永久保留一个已完成的 Promise —— 之后所有保存都被这个
+    // 旧 Promise 直接吞掉，界面就永远停在「正在保存…」。用 finally 统一清理，
+    // 无论同步/异步/抛错都能释放。
+    const job = (async () => {
+      try {
+        await runSync(c);
+      } catch (e) {
+        notify(
+          e.message + "；未保存的修改已保留，请勿清理浏览器数据。",
+          true,
+        );
+        throw e;
+      }
+    })().finally(() => {
+      if (running[c] === job) delete running[c];
+    });
+    running[c] = job;
+    return job;
   }
   function persist(c) {
     mark(c);
@@ -194,10 +219,18 @@
     persist(c);
   }
   async function flush() {
-    for (const c of Object.keys(pending)) {
-      clearTimeout(timers[c]);
-      await sync(c);
+    const collections = Object.keys(pending);
+    for (const c of collections) clearTimeout(timers[c]);
+    let failure = null;
+    for (const c of collections) {
+      try {
+        await sync(c);
+      } catch (e) {
+        // 单个集合失败不能中断其余集合的落盘
+        failure = failure || e;
+      }
     }
+    if (failure) throw failure;
   }
   async function load() {
     pending = parse(JOURNAL, {});
@@ -231,19 +264,26 @@
       form.className = "login-panel";
       const title = document.createElement("h2");
       title.textContent = "进入 CineStudio";
+      const userLabel = document.createElement("label");
+      userLabel.textContent = "用户名（多用户登录时填写）";
+      const userInput = document.createElement("input");
+      userInput.type = "text";
+      userInput.autocomplete = "username";
+      userInput.placeholder = "单用户访问口令模式可留空";
       const label = document.createElement("label");
-      label.textContent = "工作台访问口令";
+      label.textContent = "访问口令 / 密码";
       const input = document.createElement("input");
       input.type = "password";
       input.autocomplete = "current-password";
       input.required = true;
+      userLabel.append(userInput);
       label.append(input);
       const button = document.createElement("button");
       button.className = "btn btn--primary";
       button.textContent = "登录";
       const msg = document.createElement("p");
       msg.setAttribute("role", "alert");
-      form.append(title, label, button, msg);
+      form.append(title, userLabel, label, button, msg);
       wrap.append(form);
       document.body.append(wrap);
       form.onsubmit = async (event) => {
@@ -253,7 +293,14 @@
           const r = await fetch("/api/session", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ token: input.value }),
+            body: JSON.stringify(
+              userInput.value.trim()
+                ? {
+                    username: userInput.value.trim(),
+                    password: input.value,
+                  }
+                : { token: input.value },
+            ),
           });
           const d = await r.json();
           if (!r.ok) throw new Error(d.error);
@@ -326,6 +373,7 @@
       "images.js",
       "characters.js",
       "storyboard.js",
+      "board.js",
       "videos.js",
       "production.js",
     ]) {

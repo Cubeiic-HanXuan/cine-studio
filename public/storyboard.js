@@ -9,8 +9,85 @@
 const SB_KEY = "agnes.studio.projects.v1";
 const POLL_SB_MS = 1500;
 
-const SHOT_SIZES = ["远景", "全景", "中景", "近景", "特写"];
-const CAMERA_MOVES = ["固定", "推", "拉", "摇", "移", "跟", "环绕"];
+const SHOT_SIZES = ["大远景", "远景", "全景", "中景", "中近景", "近景", "特写", "大特写"];
+const CAMERA_MOVES = ["固定", "推", "拉", "摇", "移", "跟", "升降", "环绕", "甩镜", "手持", "变焦"];
+const SHOT_ANGLES = ["平视", "俯拍", "仰拍", "斜角", "过肩", "航拍"];
+const SHOT_LENSES = ["广角", "标准", "长焦", "微距"];
+const SHOT_LIGHTS = ["自然光", "柔光", "硬光", "逆光", "侧光", "霓虹", "低调", "高调"];
+const COLOR_TONES = ["自然", "冷调", "暖调", "胶片", "霓虹", "黑白", "赛博"];
+const SHOT_TRANSITIONS = ["切", "叠化", "淡入淡出", "划像", "白闪"];
+const STORY_BEATS = ["钩子", "铺垫", "冲突", "反转", "高潮", "收尾"];
+
+// 场次容器的配色，按创建顺序循环取用
+const SCENE_COLORS = ["#8b5cf6", "#22d3ee", "#f472b6", "#f59e0b", "#34d399", "#60a5fa", "#fb7185", "#a3e635"];
+
+// 结构化字段 → 镜头语言短语。写成短语而不是直接拼字段，
+// 是因为模型对「缓慢推近」的响应明显好于「推」。
+const CAMERA_PHRASE = {
+  size: {
+    大远景: "大远景，环境为主",
+    远景: "远景，交代空间关系",
+    全景: "全景，人物全身入画",
+    中景: "中景，人物腰部以上",
+    中近景: "中近景，胸口以上",
+    近景: "近景，面部为主",
+    特写: "特写，强调细节",
+    大特写: "大特写，极致细节",
+  },
+  angle: {
+    平视: "平视机位",
+    俯拍: "俯拍",
+    仰拍: "仰拍",
+    斜角: "斜角构图",
+    过肩: "过肩镜头",
+    航拍: "航拍俯视",
+  },
+  move: {
+    固定: "固定机位",
+    推: "缓慢推近",
+    拉: "缓慢拉远",
+    摇: "横摇镜头",
+    移: "平移跟移",
+    跟: "跟随拍摄",
+    升降: "升降镜头",
+    环绕: "环绕主体",
+    甩镜: "快速甩镜",
+    手持: "手持轻微晃动",
+    变焦: "变焦推拉",
+  },
+  lens: {
+    广角: "广角镜头，空间纵深强",
+    标准: "标准 35mm 视角",
+    长焦: "长焦压缩空间",
+    微距: "微距细节",
+  },
+  light: {
+    自然光: "自然光",
+    柔光: "柔和散射光",
+    硬光: "硬光高反差",
+    逆光: "逆光轮廓",
+    侧光: "侧光造型",
+    霓虹: "霓虹环境光",
+    低调: "低调布光",
+    高调: "高调明亮",
+  },
+  tone: {
+    自然: "自然色调",
+    冷调: "冷色调",
+    暖调: "暖色调",
+    胶片: "胶片质感",
+    霓虹: "霓虹赛博色",
+    黑白: "黑白影调",
+    赛博: "赛博朋克色调",
+  },
+  transition: {
+    切: "硬切",
+    叠化: "叠化",
+    淡入淡出: "淡入淡出",
+    划像: "划像",
+    白闪: "白闪过渡",
+  },
+};
 const SHOT_MODES = [
   { value: "text", label: "文生视频" },
   { value: "image", label: "图生视频" },
@@ -44,6 +121,7 @@ function loadProjects() {
     projects = [];
   }
   if (!Array.isArray(projects)) projects = [];
+  projects = projects.filter((p) => p && typeof p === "object").map(ensureProjectShape);
   projects.forEach(p => { if (p.size === "960P") p.size = "1080P"; });
   projects.forEach((p) =>
     (p.shots || []).forEach((s) => {
@@ -73,7 +151,84 @@ function newProject(name) {
     size: "720P",
     aspect_ratio: "9:16",
     shots: [],
+    scenes: [],
+    promptLib: [],
+    cameraInject: true,
+    canvas: { zoom: 1, x: 40, y: 40, grid: true, snap: true, minimap: true },
   };
+}
+
+// 老项目 / 老 JSON 没有画布相关字段，读取时统一补齐，不写迁移脚本。
+function ensureProjectShape(p) {
+  if (!Array.isArray(p.scenes)) p.scenes = [];
+  // 手动连线已废弃：箭头现在由镜号顺序自动推导，旧数据直接丢弃，避免残留孤立边
+  if (p.edges !== undefined) delete p.edges;
+  if (!Array.isArray(p.promptLib)) p.promptLib = [];
+  if (p.cameraInject === undefined) p.cameraInject = true;
+  if (!p.canvas || typeof p.canvas !== "object") p.canvas = {};
+  const c = p.canvas;
+  if (!Number.isFinite(c.zoom) || c.zoom <= 0) c.zoom = 1;
+  if (!Number.isFinite(c.x)) c.x = 40;
+  if (!Number.isFinite(c.y)) c.y = 40;
+  if (typeof c.grid !== "boolean") c.grid = true;
+  if (typeof c.snap !== "boolean") c.snap = true;
+  if (typeof c.minimap !== "boolean") c.minimap = true;
+  if (typeof c.showFlow !== "boolean") c.showFlow = true;
+  if (!Array.isArray(p.shots)) p.shots = [];
+  return p;
+}
+
+function sceneById(proj, id) {
+  return (proj?.scenes || []).find((s) => s.id === id) || null;
+}
+
+function addScene(proj, name) {
+  const color = SCENE_COLORS[(proj.scenes?.length || 0) % SCENE_COLORS.length];
+  const scene = { id: uid(), name: name || `第 ${(proj.scenes?.length || 0) + 1} 场`, color, note: "" };
+  proj.scenes ||= [];
+  proj.scenes.push(scene);
+  return scene;
+}
+
+// ---------------------------------------------------------------------------
+// 镜头语言 → prompt
+// 画布、分镜列表、批量生成、prompt 预览共用这一份实现，
+// 避免出现「预览的和发出去的不一样」。
+// ---------------------------------------------------------------------------
+function cameraPhrase(shot) {
+  const parts = [];
+  const size = CAMERA_PHRASE.size[shot.shotSize] || shot.shotSize;
+  if (size) parts.push(size);
+  if (shot.angle) parts.push(CAMERA_PHRASE.angle[shot.angle] || shot.angle);
+  if (shot.cameraMove) parts.push(CAMERA_PHRASE.move[shot.cameraMove] || shot.cameraMove);
+  if (shot.lens) parts.push(CAMERA_PHRASE.lens[shot.lens] || shot.lens);
+  return parts.filter(Boolean).join(" · ");
+}
+
+function lightPhrase(shot) {
+  return [
+    shot.lighting ? CAMERA_PHRASE.light[shot.lighting] || shot.lighting : "",
+    shot.tone ? CAMERA_PHRASE.tone[shot.tone] || shot.tone : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+function composeShotPrompt(shot, proj) {
+  const inject = !proj || proj.cameraInject !== false;
+  const lines = [];
+  const desc = (shot.description || "").trim();
+  if (desc) lines.push("【画面】" + desc);
+  if (!inject) return lines.join("\n");
+
+  const cam = cameraPhrase(shot);
+  if (cam) lines.push("【镜头】" + cam);
+  const light = lightPhrase(shot);
+  if (light) lines.push("【光线】" + light);
+  if (shot.beat) lines.push("【叙事】" + shot.beat);
+  // 转场是剪辑阶段的镜头间属性，模型无法在单镜生成里表现，
+  // 所以只进分镜表/分镜册，不污染提交的 prompt。
+  return lines.join("\n");
 }
 
 function persist() {
@@ -85,9 +240,18 @@ function persist() {
 function normalizeShot(s) {
   return {
     id: s.id || uid(),
+    sceneId: s.sceneId || null,
     scene: s.scene || "",
     shotSize: s.shotSize || "中景",
+    angle: s.angle || "平视",
     cameraMove: s.cameraMove || "固定",
+    lens: s.lens || "标准",
+    lighting: s.lighting || "自然光",
+    tone: s.tone || "自然",
+    transition: s.transition || "切",
+    beat: s.beat || "",
+    // 随机种子：填了就带上，便于复现某个镜头；留空则由服务端随机
+    seed: Number.isSafeInteger(s.seed) ? s.seed : null,
     description: s.description || "",
     dialogue: s.dialogue || "",
     seconds: s.seconds || 5,
@@ -104,6 +268,11 @@ function normalizeShot(s) {
     selectedTakeId: s.selectedTakeId || null,
     _src: s._src ? structuredClone(s._src) : null,
     castVariants: s.castVariants || {},
+    // 画布坐标。缺失时由画布在首次进入时自动排布，不写死默认值，
+    // 这样导入老剧本仍然可以按新的自动布局规则落位。
+    canvas: s.canvas && Number.isFinite(s.canvas.x) && Number.isFinite(s.canvas.y)
+      ? { x: s.canvas.x, y: s.canvas.y }
+      : null,
   };
 }
 
@@ -149,6 +318,8 @@ function renderStoryboard() {
   if (typeof applySizeAvailability === "function") applySizeAvailability();
   sbAspect.value = proj.aspect_ratio || "9:16";
   sbList.innerHTML = "";
+  // 镜头很多时关掉逐卡入场动画（见 styles.css 的 .sb-list.is-long）
+  sbList.classList.toggle("is-long", proj.shots.length > 40);
   if (!proj.shots.length) {
     sbList.appendChild(sbEmpty);
     renderCastStat();
@@ -194,6 +365,45 @@ function makeShotCard(shot, index) {
   modeSel.title = "生成模式";
 
   head.append(no, scene, sizeSel, camSel, secSel, modeSel);
+
+  // ---- 镜头语言 ----
+  // 景别 / 运镜原来直接拼在 prompt 尾部，机位、焦段、光线、色调、转场、节拍
+  // 这六项在短剧里同样决定画面，所以做成结构化字段，统一由 composeShotPrompt 生成。
+  const camRow = el("div", "shot-camera");
+  // 带小标签的字段，避免一排没有说明的下拉框（只有 title 提示不够直观）
+  const camField = (labelText, control) => {
+    const wrap = el("label", "shot-camera__field");
+    const span = el("span", "shot-camera__label");
+    span.textContent = labelText;
+    wrap.append(span, control);
+    return wrap;
+  };
+  const sceneOpts = [{ value: "", label: "未分场" }, ...(proj.scenes || []).map((s) => ({ value: s.id, label: s.name }))];
+  const sceneSel = makeSelect(sceneOpts, shot.sceneId || "");
+  sceneSel.classList.add("shot-select", "shot-camera__select", "shot-camera__scene");
+  sceneSel.title = "场次";
+  sceneSel.addEventListener("change", () => {
+    shot.sceneId = sceneSel.value || null;
+    persist();
+  });
+  camRow.appendChild(camField("场次", sceneSel));
+
+  const addCamSelect = (field, options, title) => {
+    const sel = makeSelect(options, shot[field] || "");
+    sel.classList.add("shot-select", "shot-camera__select");
+    sel.title = title;
+    sel.addEventListener("change", () => {
+      shot[field] = sel.value;
+      persist();
+    });
+    camRow.appendChild(camField(title.replace(/^镜头/, "").replace(/^与下一镜的/, ""), sel));
+  };
+  addCamSelect("angle", SHOT_ANGLES, "机位角度");
+  addCamSelect("lens", SHOT_LENSES, "镜头焦段");
+  addCamSelect("lighting", SHOT_LIGHTS, "光线");
+  addCamSelect("tone", COLOR_TONES, "色调");
+  addCamSelect("transition", SHOT_TRANSITIONS, "与下一镜的转场");
+  addCamSelect("beat", [{ value: "", label: "节拍 —" }, ...STORY_BEATS.map((b) => ({ value: b, label: b }))], "叙事节拍");
 
   // ---- 描述与台词 ----
   const body = el("div", "shot-body");
@@ -273,7 +483,7 @@ function makeShotCard(shot, index) {
 
   // ---- 组装 ----
   const castEl = el("div", "shot-cast");
-  card.append(head, castEl, body, meta, resultEl, actions);
+  card.append(head, camRow, castEl, body, meta, resultEl, actions);
 
   // 模式切换：切换参考图区域的显示
   modeSel.addEventListener("change", () => {
@@ -673,13 +883,15 @@ function buildShotRequest(shot) {
   if (!description) return { error: "请先填写「画面描述」" };
   const mode = shot.mode || "text";
   const body = {
-    prompt: description + "\n\n镜头设置：" + (shot.shotSize || "中景") + "；运镜：" + (shot.cameraMove || "固定") + "。",
+    provider: window.CineModels?.provider?.() || "agnes",
+    prompt: composeShotPrompt(shot, proj),
     seconds: String(shot.seconds || 5),
     size: proj.size || "720P",
     aspect_ratio: proj.aspect_ratio || "9:16",
     mode: mode === "image" ? "keyframe" : "text",
     model: currentModel, // 复用 app.js 顶栏选择的模型
   };
+  if (Number.isSafeInteger(shot.seed)) body.seed = shot.seed;
 
   if (mode === "image") {
     if (!shot.refImage?.url || shot.refImage.uploading) return { error: "图生视频需要先上传参考图" };
@@ -769,6 +981,8 @@ async function pollShot(shot) {
       const data = await res.json().catch(() => ({}));
       if (res.ok) {
         backoff = 2000;
+        const prevStatus = t.status;
+        const prevProgress = t.progress;
         t.status = data.status || t.status;
         t.progress = typeof data.progress === "number" ? data.progress : t.progress;
         t.url = extractUrl(data) || t.url || null;
@@ -779,7 +993,9 @@ async function pollShot(shot) {
         t.error = data.error || "查询暂不可用，后台将继续恢复";
         await sleep(5000); continue;
       }
-      persist();
+      // 进度每 1.5s 变一次就整表落盘太浪费（批量生成时是每秒几十次 localStorage 写入），
+      // 只在状态变化或用肉眼可见的进度档位变化时保存。
+      if (t.status !== prevStatus || Math.abs((t.progress || 0) - (prevProgress || 0)) >= 5) persist();
       renderShotResult(shot, shotEl(shot, ".shot-result"));
       if (t.status === "completed") { toast("镜头生成完成 🎬", "ok", 2000); break; }
       if (t.status === "failed" || t.status === "error") break;
@@ -908,20 +1124,9 @@ function setBatchBusy(b) {
 function addShot() {
   const proj = currentProject();
   if (!proj) return;
-  proj.shots.push({
-    id: uid(),
-    scene: "",
-    shotSize: "中景",
-    cameraMove: "固定",
-    description: "",
-    dialogue: "",
-    seconds: 5,
-    mode: "text",
-    refImage: null,
-    cast: null,
-    note: "",
-    task: null,
-  });
+  // 统一走 normalizeShot：新增的镜头语言字段（机位/焦段/光线/色调/转场/节拍）
+  // 都要有默认值，否则下拉框的 value 对不上 option，会显示成空白。
+  proj.shots.push(normalizeShot({}));
   persist();
   renderStoryboard();
 }
@@ -1015,6 +1220,196 @@ function exportProject() {
   toast("已导出剧本 JSON", "ok");
 }
 
+// ---------------------------------------------------------------------------
+// 导出：分镜表 CSV / 分镜册（可打印成 PDF）
+// ---------------------------------------------------------------------------
+const absMedia = (u) => {
+  if (!u) return "";
+  if (/^(https?:|data:)/i.test(u)) return u;
+  if (u.startsWith("blob:")) return "";
+  return location.origin + (u.startsWith("/") ? u : "/" + u);
+};
+
+function shotCastLabel(shot) {
+  if (!window.CineCast) return "";
+  return CineCast.resolveCast(shot, CineCast.all())
+    .map((r) => (r.character ? r.character.name : r.label))
+    .join("、");
+}
+
+function shotStatusLabel(shot) {
+  return shot.task ? STATUS_LABEL[shot.task.status] || shot.task.status : "未生成";
+}
+
+function storyboardRows(proj) {
+  return (proj.shots || []).map((shot, i) => {
+    const scene = sceneById(proj, shot.sceneId);
+    return {
+      no: String(i + 1).padStart(2, "0"),
+      sceneGroup: scene ? scene.name : "",
+      location: shot.scene || "",
+      shotSize: shot.shotSize || "",
+      angle: shot.angle || "",
+      move: shot.cameraMove || "",
+      lens: shot.lens || "",
+      lighting: shot.lighting || "",
+      tone: shot.tone || "",
+      transition: shot.transition || "",
+      beat: shot.beat || "",
+      seconds: shot.seconds || 5,
+      cast: shotCastLabel(shot),
+      description: shot.description || "",
+      dialogue: shot.dialogue || "",
+      note: shot.note || "",
+      status: shotStatusLabel(shot),
+    };
+  });
+}
+
+function downloadBlob(blob, name) {
+  const a = el("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+const CSV_COLUMNS = [
+  ["no", "镜号"],
+  ["sceneGroup", "场次"],
+  ["location", "场景"],
+  ["shotSize", "景别"],
+  ["angle", "机位"],
+  ["move", "运镜"],
+  ["lens", "焦段"],
+  ["lighting", "光线"],
+  ["tone", "色调"],
+  ["transition", "转场"],
+  ["beat", "叙事节拍"],
+  ["seconds", "时长(秒)"],
+  ["cast", "角色"],
+  ["description", "画面描述"],
+  ["dialogue", "台词"],
+  ["note", "备注"],
+  ["status", "状态"],
+];
+
+function exportStoryboardCsv() {
+  const proj = currentProject();
+  if (!proj) return;
+  if (!proj.shots.length) { toast("这个剧本还没有镜头", "info"); return; }
+  const quote = (v) => '"' + String(v ?? "").replace(/"/g, '""') + '"';
+  const lines = [CSV_COLUMNS.map((c) => quote(c[1])).join(",")];
+  storyboardRows(proj).forEach((row) => {
+    lines.push(CSV_COLUMNS.map(([k]) => quote(row[k])).join(","));
+  });
+  // BOM 让 Excel 按 UTF-8 打开，不然中文全是乱码
+  downloadBlob(
+    new Blob(["\ufeff" + lines.join("\r\n")], { type: "text/csv;charset=utf-8" }),
+    (proj.name || "storyboard").replace(/[\\/:*?"<>|]/g, "_") + "-分镜表.csv"
+  );
+  toast("已导出分镜表 CSV", "ok");
+}
+
+function openStoryboardSheet() {
+  const proj = currentProject();
+  if (!proj) return;
+  if (!proj.shots.length) { toast("这个剧本还没有镜头", "info"); return; }
+
+  const rows = storyboardRows(proj);
+  const total = rows.reduce((n, r) => n + Number(r.seconds || 0), 0);
+  const done = rows.filter((r) => r.status === "已完成").length;
+  const cast = new Set();
+  rows.forEach((r) => r.cast.split("、").filter(Boolean).forEach((n) => cast.add(n)));
+
+  const cards = rows
+    .map((r, i) => {
+      const shot = proj.shots[i];
+      const video = shotVideoUrl(shot);
+      const still = absMedia(shot.refImage && (shot.refImage.localUrl || shot.refImage.url));
+      const media = video
+        ? `<video src="${esc(absMedia(video))}" preload="metadata" muted playsinline></video>`
+        : still
+        ? `<img src="${esc(still)}" alt="">`
+        : `<div class="blank">${esc(r.shotSize || "未生成")}</div>`;
+      return `<figure class="card">
+        <div class="card__media">${media}<span class="card__no">${r.no}</span></div>
+        <figcaption>
+          <div class="card__row"><b>${esc(r.location || r.sceneGroup || "未命名场景")}</b><span>${r.seconds}s</span></div>
+          <div class="card__tags">${[r.shotSize, r.angle, r.move, r.lens].filter(Boolean).map((t) => `<i>${esc(t)}</i>`).join("")}</div>
+          <p class="card__desc">${esc(r.description)}</p>
+          ${r.dialogue ? `<p class="card__dia">「${esc(r.dialogue)}」</p>` : ""}
+          <div class="card__meta">${[r.cast && "角色：" + r.cast, r.lighting, r.tone, r.transition].filter(Boolean).map(esc).join(" ｜ ")}</div>
+        </figcaption>
+      </figure>`;
+    })
+    .join("");
+
+  const html = `<!doctype html><html lang="zh-Hans"><head><meta charset="utf-8">
+  <title>${esc(proj.name)} · 分镜册</title>
+  <style>
+    :root{--ink:#12101a;--muted:#6b6880;--line:#e3e0ee}
+    *{box-sizing:border-box}
+    body{margin:0;padding:32px 36px 48px;background:#fff;color:var(--ink);
+      font:14px/1.6 "Inter","PingFang SC","Microsoft YaHei",system-ui,sans-serif}
+    header{display:flex;justify-content:space-between;align-items:flex-end;gap:24px;
+      border-bottom:2px solid var(--ink);padding-bottom:14px;margin-bottom:8px}
+    h1{font-size:26px;margin:0;letter-spacing:.01em}
+    .meta{color:var(--muted);font-size:12.5px;text-align:right;line-height:1.7}
+    .stats{display:flex;gap:18px;flex-wrap:wrap;margin:14px 0 22px;color:var(--muted);font-size:12.5px}
+    .stats b{color:var(--ink);font-weight:600}
+    .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:18px}
+    .card{margin:0;border:1px solid var(--line);border-radius:10px;overflow:hidden;break-inside:avoid;background:#fff}
+    .card__media{position:relative;width:100%;aspect-ratio:var(--ar,16/9);background:#f3f1f8;display:grid;place-items:center;overflow:hidden}
+    .card__media img,.card__media video{object-fit:contain;background:#f3f1f8}
+    .card__media img,.card__media video{width:100%;height:100%;object-fit:cover;display:block}
+    .card__media .blank{color:#a7a3b8;font-size:12px}
+    .card__no{position:absolute;left:8px;top:8px;background:var(--ink);color:#fff;font:600 11px/1 ui-monospace,monospace;
+      padding:5px 7px;border-radius:6px;letter-spacing:.05em}
+    figcaption{padding:10px 12px 12px}
+    .card__row{display:flex;justify-content:space-between;gap:8px;font-size:13px}
+    .card__row span{color:var(--muted);font-variant-numeric:tabular-nums}
+    .card__tags{display:flex;gap:4px;flex-wrap:wrap;margin:6px 0 7px}
+    .card__tags i{font-style:normal;font-size:10.5px;color:#4b3f77;background:#efecfa;border:1px solid #e2ddf5;
+      border-radius:5px;padding:1px 5px}
+    .card__desc{margin:0;font-size:12.5px;line-height:1.65;white-space:pre-wrap}
+    .card__dia{margin:6px 0 0;font-size:12.5px;color:#7c3aed}
+    .card__meta{margin-top:7px;color:var(--muted);font-size:11px}
+    .toolbar{position:fixed;right:20px;bottom:20px;display:flex;gap:8px}
+    .toolbar button{font:inherit;padding:9px 16px;border-radius:9px;border:1px solid var(--ink);background:var(--ink);
+      color:#fff;cursor:pointer}
+    @page{size:A4;margin:12mm}
+    @media print{.toolbar{display:none}body{padding:0}}
+  </style></head><body>
+  <header><h1>${esc(proj.name)}</h1>
+    <div class="meta">${esc(proj.aspect_ratio || "")} · ${esc(proj.size || "")}<br>${new Date().toLocaleDateString("zh-CN")}</div>
+  </header>
+  <div class="stats"><span><b>${rows.length}</b> 个镜头</span><span>总时长 <b>${total}s</b></span>
+    <span>已生成 <b>${done}</b></span><span>角色 <b>${cast.size}</b></span></div>
+  <div class="grid" style="--ar:${esc((proj.aspect_ratio || "16:9").replace(":", "/"))}">${cards}</div>
+  <div class="toolbar"><button onclick="window.print()">打印 / 存为 PDF</button></div>
+  </body></html>`;
+
+  const win = window.open("", "_blank");
+  if (!win) {
+    downloadBlob(new Blob([html], { type: "text/html;charset=utf-8" }), (proj.name || "storyboard") + "-分镜册.html");
+    toast("已下载分镜册 HTML（浏览器拦截了新窗口）", "info", 4200);
+    return;
+  }
+  win.document.open();
+  win.document.write(html);
+  win.document.close();
+  toast("分镜册已打开，可直接打印成 PDF", "ok");
+}
+
+function shotVideoUrl(shot) {
+  const t = shot.task;
+  if (!t || t.status !== "completed") return "";
+  return t.localUrl || t.url || "";
+}
+
 function importProject() {
   sbImportFile.click();
 }
@@ -1031,6 +1426,19 @@ sbImportFile.addEventListener("change", async () => {
     p.shots = (data.shots || []).map(normalizeShot);
     p.size = data.size === "960P" ? "1080P" : data.size || "720P";
     p.aspect_ratio = data.aspect_ratio || "9:16";
+    p.scenes = Array.isArray(data.scenes)
+      ? data.scenes
+          .filter((s) => s && s.id)
+          .map((s) => ({ id: s.id, name: s.name || "未命名场", color: s.color || "#8b5cf6", note: s.note || "" }))
+      : [];
+    p.promptLib = Array.isArray(data.promptLib)
+      ? data.promptLib.filter((x) => x && x.text).map((x) => ({ id: x.id || uid(), name: x.name || "片段", text: String(x.text), tags: Array.isArray(x.tags) ? x.tags : [] }))
+      : [];
+    p.cameraInject = data.cameraInject !== false;
+    ensureProjectShape(p);
+    // 引用了不存在的场次时清空，避免画布出现幽灵分组
+    const sceneIds = new Set(p.scenes.map((s) => s.id));
+    p.shots.forEach((s) => { if (s.sceneId && !sceneIds.has(s.sceneId)) s.sceneId = null; });
     projects.push(p);
     currentProjectId = p.id;
     saveProjects();
@@ -1045,6 +1453,16 @@ sbImportFile.addEventListener("change", async () => {
 // ---------------------------------------------------------------------------
 // 视图切换
 // ---------------------------------------------------------------------------
+const VIEW_TARGETS = {
+  single: "singleView",
+  images: "imagesView",
+  characters: "charactersView",
+  board: "boardView",
+  storyboard: "storyboardView",
+  videos: "videosView",
+  production: "productionView",
+};
+
 document.querySelectorAll(".view-tab").forEach((tab) => {
   tab.addEventListener("click", () => {
     document.querySelectorAll(".view-tab").forEach((t) => {
@@ -1053,19 +1471,17 @@ document.querySelectorAll(".view-tab").forEach((tab) => {
       t.setAttribute("aria-selected", String(active));
     });
     const view = tab.dataset.view;
-    singleView.hidden = view !== "single";
-    sbView.hidden = view !== "storyboard";
-    const iv = document.getElementById("imagesView");
-    if (iv) iv.hidden = view !== "images";
-    const cv = document.getElementById("charactersView");
-    if (cv) cv.hidden = view !== "characters";
-    const vv = document.getElementById("videosView");
-    if (vv) vv.hidden = view !== "videos";
+    for (const [name, id] of Object.entries(VIEW_TARGETS)) {
+      const node = document.getElementById(id);
+      if (node) node.hidden = name !== view;
+    }
+    // 离开画布时退出最大化，避免其它视图被隐藏掉顶栏
+    if (view !== "board") document.body.classList.remove("is-board-max");
     if (view === "storyboard") renderStoryboard();
     if (view === "images" && typeof renderImages === "function") renderImages();
     if (view === "characters" && typeof renderCharacters === "function") renderCharacters();
     if (view === "videos" && typeof renderVideos === "function") renderVideos();
-    const pv = document.getElementById("productionView"); if (pv) pv.hidden = view !== "production";
+    if (view === "board" && window.CineBoard) CineBoard.refresh();
     if (view === "production" && window.CineProduction) CineProduction.refresh();
   });
 });
@@ -1089,11 +1505,69 @@ document.getElementById("sbExport").addEventListener("click", exportProject);
 document.getElementById("sbImport").addEventListener("click", importProject);
 document.getElementById("sbAddShot").addEventListener("click", addShot);
 sbBatchBtn.addEventListener("click", batchGenerate);
+document.getElementById("sbAddScene")?.addEventListener("click", addSceneFromList);
+
+async function addSceneFromList() {
+  const p = currentProject();
+  if (!p) return;
+  const name = await openDialog({
+    title: "新建场次",
+    message: "场次用于把同一场景的镜头组织在一起；新建后可在每个镜头的「场次」下拉里选择。",
+    inputLabel: "场次名称",
+    inputValue: `第 ${(p.scenes?.length || 0) + 1} 场`,
+    hasInput: true,
+    confirmText: "创建",
+  });
+  if (!name) return;
+  addScene(p, name);
+  persist();
+  renderStoryboard();
+  toast("场次已创建", "ok", 2000);
+}
+
+// 画布 / 导出相关的对外接口。board.js 在 storyboard.js 之后加载，
+// 复用这里的项目数据、提示词合成与生成链路，避免两套实现漂移。
+window.CineStoryboard = {
+  projects: () => projects,
+  current: () => currentProject(),
+  setCurrent: (id) => { currentProjectId = id; saveProjects(); renderProjectSelect(); renderStoryboard(); },
+  persist,
+  saveProjects,
+  normalizeShot,
+  newProject,
+  addScene,
+  sceneById,
+  composeShotPrompt,
+  cameraPhrase,
+  lightPhrase,
+  buildShotRequest,
+  generateShot,
+  renderStoryboard,
+  renderProjectSelect,
+  exportStoryboardCsv,
+  openStoryboardSheet,
+  shotVideoUrl,
+  shotCastLabel,
+  shotStatusLabel,
+  SHOT_SIZES,
+  CAMERA_MOVES,
+  SHOT_ANGLES,
+  SHOT_LENSES,
+  SHOT_LIGHTS,
+  COLOR_TONES,
+  SHOT_TRANSITIONS,
+  STORY_BEATS,
+  SCENE_COLORS,
+};
 
 function initStoryboard() {
   loadProjects();
   renderProjectSelect();
   renderStoryboard();
+  const csvBtn = document.getElementById("sbExportCsv");
+  if (csvBtn) csvBtn.addEventListener("click", exportStoryboardCsv);
+  const sheetBtn = document.getElementById("sbExportSheet");
+  if (sheetBtn) sheetBtn.addEventListener("click", openStoryboardSheet);
   // 角色库变动（新建 / 配了定妆照 / 改上限）后刷新角色行。
   // 只在分镜视图可见时重渲染：一个剧本可能有几十条镜头，后台白跑没必要。
   if (window.CineCast) {

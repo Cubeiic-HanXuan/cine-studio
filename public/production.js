@@ -1455,6 +1455,7 @@
   window.CineProduction = { refresh, bindImage, bindCharacter, editVariants };
   // 任务列表可自动刷新，编辑时不重绘以免打断用户输入。
   setInterval(() => {
-    if (!root.hidden && activeTab === "jobs") refresh();
+    // 页面在后台 / 不在任务页时不刷新，避免无意义的请求和整页重绘
+    if (!document.hidden && !root.hidden && activeTab === "jobs") refresh();
   }, 5000);
 })();
