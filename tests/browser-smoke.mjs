@@ -50,6 +50,25 @@ try {
     "wan2.7-i2v-2026-04-25",
   ]);
 
+  // 自定义配置：可选接口协议，且未内置图片模型的厂商也能声明图片模型
+  await page.locator("#providerSelect").selectOption("custom");
+  await page.locator("#protocolRow").waitFor({ state: "visible" });
+  assert.deepEqual(
+    await page
+      .locator("#protocolSelect option")
+      .evaluateAll((els) => els.map((e) => e.value)),
+    ["openai", "dashscope"],
+  );
+  await page.locator("#addCustomModelBtn").click();
+  await page.locator("#customModelForm").waitFor({ state: "visible" });
+  assert.equal(
+    await page.locator('#cmKind option[value="image"]').isDisabled(),
+    false,
+  );
+  await page.locator("#cmKind").selectOption("image");
+  assert.equal(await page.locator("#cmImageNote").isVisible(), true);
+  await page.locator("#cmCancelBtn").click();
+
   // 自定义模型：在设置里声明能力 → 出现在模型下拉 → 编辑 → 删除后回退默认
   await page.locator("#providerSelect").selectOption("openai");
   await page.locator("#addCustomModelBtn").click();
@@ -110,6 +129,14 @@ try {
     const s = await (await app.request("/api/settings")).json();
     return s.model === "sora-2" && s.provider === "openai";
   }, 10000);
+  // 删除后的设置刷新还有一次 loadModels 在途；等列表真的移除再切厂商，
+  // 否则迟到的 loadSettings 响应会把下拉改回 openai。
+  await page.waitForFunction(
+    () =>
+      !document
+        .querySelector("#customModelList")
+        ?.innerText.includes("browser-custom-video"),
+  );
   await page.locator("#providerSelect").selectOption("agnes");
   await page.locator("#saveSettingsBtn").click();
   await page.locator("#settingsModal").waitFor({ state: "hidden" });

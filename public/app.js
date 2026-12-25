@@ -177,6 +177,9 @@ const secretKeyInput = $("#secretKey");
 const providerNote = $("#providerNote");
 const providerKeyNote = $("#providerKeyNote");
 const modelSelect = $("#modelSelect");
+const imageModelSelect = $("#imageModelSelect");
+const protocolRow = $("#protocolRow");
+const protocolSelect = $("#protocolSelect");
 const toastStack = $("#toastStack");
 const addCustomModelBtn = $("#addCustomModelBtn");
 const customModelList = $("#customModelList");
@@ -1711,7 +1714,7 @@ async function loadModels() {
     if (data.providerLabel) providerLabel = data.providerLabel;
     if (data.capabilities) modelCaps = data.capabilities;
     if (Array.isArray(data.imageModels)) imageModelList = data.imageModels;
-    if (typeof data.imageModel === "string" && data.imageModel) currentImageModel = data.imageModel;
+    if (typeof data.imageModel === "string") currentImageModel = data.imageModel;
     if (Array.isArray(data.models) && data.models.length) {
       modelList = [...new Set([currentModel, ...data.models])];
       if (!modelMenu.hidden) renderModelMenu();
@@ -1740,8 +1743,8 @@ async function loadSettings() {
     providerLabel = data.providerLabel || "Agnes AI";
     currentImageModel = data.imageModel || "";
     videoDirInput.value = data.videoDir || "";
-    currentModel = data.model || DEFAULT_MODEL;
-    modelNameEl.textContent = currentModel;
+    currentModel = data.model || (data.provider === "custom" ? "" : DEFAULT_MODEL);
+    modelNameEl.textContent = currentModel || "未配置模型";
     if (modelProviderEl) {
       modelProviderEl.textContent = providerLabel;
       modelProviderEl.title = "当前厂商：" + providerLabel;
@@ -1786,6 +1789,11 @@ function fillProviderFields(id) {
       ? "已配置 " + p.secretKeyMasked + "（留空保持不变）"
       : "Secret Key";
   }
+  if (protocolRow) {
+    protocolRow.hidden = !p.custom;
+    if (protocolSelect)
+      protocolSelect.value = p.protocol || p.defaultProtocol || "openai";
+  }
   if (providerNote) {
     const parts = [];
     if (p.note) parts.push(p.note);
@@ -1809,6 +1817,42 @@ function fillProviderFields(id) {
     modelSelect.value = (p.models || []).includes(p.model)
       ? p.model
       : p.defaultModel || (p.models || [])[0] || "";
+  }
+  if (imageModelSelect) {
+    imageModelSelect.innerHTML = "";
+    const imageIds = p.imageModels || [];
+    const customImageIds = new Set(
+      (p.customModels || [])
+        .filter((m) => m.kind === "image")
+        .map((m) => m.id),
+    );
+    if (!imageIds.length) {
+      const opt = el("option");
+      opt.value = "";
+      opt.textContent = p.custom
+        ? "暂未添加图片模型，请先在下方添加"
+        : "当前厂商不支持图片生成";
+      imageModelSelect.appendChild(opt);
+      imageModelSelect.disabled = true;
+    } else {
+      imageModelSelect.disabled = false;
+      imageIds.forEach((m) => {
+        const opt = el("option");
+        opt.value = m;
+        opt.textContent = m + (customImageIds.has(m) ? " · 自定义" : "");
+        imageModelSelect.appendChild(opt);
+      });
+      imageModelSelect.value = imageIds.includes(p.imageModel)
+        ? p.imageModel
+        : imageIds.includes(p.defaultImageModel)
+          ? p.defaultImageModel
+          : imageIds[0];
+    }
+  }
+  if (cmImageNote) {
+    cmImageNote.textContent = p.custom
+      ? "图片模型沿用当前接口协议：OpenAI 兼容走 /images/generations，DashScope 兼容走多模态图片接口。"
+      : "图片模型只需要模型 ID 与显示名称；能力沿用该厂商已有的图片接口（Agnes、OpenAI、蚂蚁数科 MaaS）。";
   }
   closeCustomModelForm();
   renderCustomModelList(p);
@@ -1938,7 +1982,8 @@ function openCustomModelForm(p, model = null, templateId = null) {
   cmKind.value = kind;
   cmKind.disabled = !!model;
   const imageOption = cmKind.querySelector('option[value="image"]');
-  if (imageOption) imageOption.disabled = !(p.imageModels || []).length;
+  if (imageOption)
+    imageOption.disabled = !p.custom && !(p.imageModels || []).length;
   let price = "";
   if (model?.priceCents) {
     const first = Object.values(model.priceCents)[0];
@@ -2097,7 +2142,9 @@ async function saveCustomModel() {
       providerSelect.value = p.id;
       fillProviderFields(p.id);
     }
-    if (modelSelect) modelSelect.value = id;
+    if (kind === "image") {
+      if (imageModelSelect && !imageModelSelect.disabled) imageModelSelect.value = id;
+    } else if (modelSelect) modelSelect.value = id;
     await loadModels();
   } catch (e) {
     showCustomModelError(e.message || "保存自定义模型失败");
@@ -2141,7 +2188,10 @@ function refreshImageModels() {
   if (!list.length) {
     const opt = el("option");
     opt.value = "";
-    opt.textContent = "当前厂商不支持图片生成";
+    opt.textContent =
+      activeProvider === "custom"
+        ? "自定义配置尚未添加图片模型"
+        : "当前厂商不支持图片生成";
     sel.appendChild(opt);
     sel.disabled = true;
     if (btn) btn.disabled = true;
@@ -2199,6 +2249,17 @@ document.addEventListener("keydown", (e) => {
 
 providerSelect?.addEventListener("change", () => fillProviderFields(providerSelect.value));
 
+protocolSelect?.addEventListener("change", () => {
+  // 未保存前也让自定义模型表单按所选协议即时判断可声明的生成模式。
+  const p = providerData.find((x) => x.id === providerSelect?.value);
+  if (!p?.custom) return;
+  p.protocol = protocolSelect.value;
+  p.supportedModes =
+    protocolSelect.value === "dashscope"
+      ? ["text", "keyframe", "reference"]
+      : ["text", "keyframe"];
+});
+
 addCustomModelBtn?.addEventListener("click", () => {
   const p = providerData.find((x) => x.id === providerSelect?.value);
   if (!p) return;
@@ -2232,6 +2293,10 @@ $("#saveSettingsBtn").addEventListener("click", async () => {
   if (secretRow && !secretRow.hidden && secretKeyInput.value.trim())
     payload.secretKey = secretKeyInput.value.trim();
   if (modelSelect && modelSelect.value) payload.model = modelSelect.value;
+  if (imageModelSelect && !imageModelSelect.disabled && imageModelSelect.value)
+    payload.imageModel = imageModelSelect.value;
+  if (protocolRow && !protocolRow.hidden && protocolSelect)
+    payload.protocol = protocolSelect.value;
   try {
     const res = await fetch("/api/settings", {
       method: "POST",

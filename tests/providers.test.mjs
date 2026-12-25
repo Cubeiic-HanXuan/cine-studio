@@ -161,6 +161,12 @@ test("provider validation rejects unknown vendors and mismatched image models", 
   // 每个厂商都至少声明了一个模型与默认 Base URL
   for (const meta of Object.values(PROVIDERS)) {
     assert.ok(meta.label);
+    if (meta.custom) {
+      // 自定义配置没有内置模型 / 默认地址：由用户在设置里填写并添加模型。
+      assert.ok(meta.protocols.includes("openai"));
+      assert.ok(meta.protocols.includes("dashscope"));
+      continue;
+    }
     assert.ok(meta.defaultBaseUrl.startsWith("https://"));
     assert.ok(Object.keys(meta.models).length > 0);
   }
@@ -909,5 +915,475 @@ test("Ant MaaS provider: DashScope video protocol, media mapping and presets", a
     }
     mock.closeAllConnections();
     await new Promise((r) => mock.close(r));
+  }
+});
+
+test("AntMaaS image models: OpenAI-compatible generation, custom image models and DashScope fallback", async () => {
+  const dir = await temp();
+  const files = await fixture(dir);
+  const imageBytes = await fs.readFile(files.image);
+  let lastImage;
+  let nativeImageBody;
+  let origin = "";
+  const mock = http.createServer(async (req, res) => {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    const url = req.url || "";
+    if (req.method === "POST" && url === "/v1/images/generations") {
+      lastImage = {
+        authorization: req.headers.authorization,
+        body: JSON.parse(raw || "{}"),
+      };
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ data: [{ url: origin + "/generated.png" }] }));
+    } else if (req.method === "GET" && url === "/generated.png") {
+      res.setHeader("Content-Type", "image/png");
+      res.end(imageBytes);
+    } else if (
+      req.method === "POST" &&
+      url === "/api/v1/services/aigc/multimodal-generation/generation"
+    ) {
+      nativeImageBody = JSON.parse(raw || "{}");
+      res.setHeader("Content-Type", "application/json");
+      res.end(
+        JSON.stringify({
+          output: { choices: [{ message: { content: [{ image: origin + "/generated.png" }] } }] },
+        }),
+      );
+    } else {
+      res.writeHead(404);
+      res.end("{}");
+    }
+  });
+  await new Promise((resolve) => mock.listen(0, "127.0.0.1", resolve));
+  origin = `http://127.0.0.1:${mock.address().port}`;
+  let app;
+  try {
+    app = await startServer(dir, {
+      ANTMAAS_API_KEY: "dummy-ant",
+      ANTMAAS_BASE_URL: origin + "/api/v1",
+      CINE_TEST_ALLOW_PRIVATE: "1",
+    });
+    assert.equal((await app.request("/api/settings", { provider: "antmaas" })).status, 200);
+    let models = await (await app.request("/api/models")).json();
+    assert.equal(models.provider, "antmaas");
+    assert.ok(models.imageModels.includes("qwen-image-2.0"));
+    assert.ok(models.imageModels.includes("z-image-turbo"));
+    assert.equal(models.imageModel, "qwen-image-2.0");
+
+    // 蚂蚁数科的图片接口是 OpenAI 兼容的 /v1/images/generations；
+    // 视频默认 Base URL 的 /api/v1 要换成 /v1，不能直接拼。
+    const first = await app.request("/api/images", {
+      provider: "antmaas",
+      model: "qwen-image-2.0",
+      prompt: "一只猫",
+      size: "1024x1024",
+    });
+    assert.equal(first.status, 202);
+    const firstJob = await first.json();
+    const firstReady = await eventually(async () => {
+      const j = await (await app.request("/api/jobs/" + firstJob.jobId)).json();
+      return j.status === "ready" && j;
+    }, 20000);
+    assert.ok(firstReady.result.localUrl.startsWith("/images/"));
+    assert.equal(lastImage.authorization, "Bearer dummy-ant");
+    assert.equal(lastImage.body.model, "qwen-image-2.0");
+    assert.equal(lastImage.body.prompt, "一只猫");
+    assert.equal(lastImage.body.size, "1024x1024");
+    assert.equal(lastImage.body.n, 1);
+    assert.equal(lastImage.body.response_format, "url");
+
+    // 蚂蚁数科也可以声明自定义图片模型，并设为该厂商的默认图片模型。
+    const added = await app.request("/api/settings/custom-models", {
+      provider: "antmaas",
+      id: "my-ant-image",
+      label: "我的蚂蚁图片模型",
+      kind: "image",
+    });
+    assert.equal(added.status, 200, JSON.stringify(await added.json()));
+    assert.equal(
+      (
+        await app.request("/api/settings", {
+          provider: "antmaas",
+          imageModel: "my-ant-image",
+        })
+      ).status,
+      200,
+    );
+    models = await (await app.request("/api/models")).json();
+    assert.ok(models.imageModels.includes("my-ant-image"));
+    assert.equal(models.imageModel, "my-ant-image");
+    const custom = await app.request("/api/images", {
+      provider: "antmaas",
+      prompt: "一张海报",
+      size: "1024x1024",
+    });
+    assert.equal(custom.status, 202);
+    const customJob = await custom.json();
+    await eventually(async () => {
+      const j = await (await app.request("/api/jobs/" + customJob.jobId)).json();
+      return j.status === "ready" && j;
+    }, 20000);
+    assert.equal(lastImage.body.model, "my-ant-image");
+
+    // z-image-turbo 只提供 DashScope 多模态协议，适配器会回退到原生接口。
+    const { ProviderRegistry, validateImage, normalizeCustomModel } = await import(
+      "../server/providers.js"
+    );
+    const registry = new ProviderRegistry({
+      getConfig: () => ({
+        providers: { antmaas: { apiKey: "dummy-ant", baseUrl: origin + "/api/v1" } },
+      }),
+      media: {
+        find: () => undefined,
+        localPath: (url) => url,
+        ingest: async (url) => ({ kind: "image", localUrl: url, bytes: 1024, width: 512, height: 512 }),
+        download: async (url, { kind }) => ({
+          kind,
+          localUrl: url,
+          bytes: 1024,
+          width: 512,
+          height: 512,
+        }),
+        reference: async (url) => url,
+      },
+      allowPrivate: true,
+    });
+    const nativePayload = await registry.prepare(
+      validateImage({
+        provider: "antmaas",
+        model: "z-image-turbo",
+        prompt: "x",
+        size: "1024x1024",
+      }),
+    );
+    const native = await registry.createImage(nativePayload, undefined, "antmaas");
+    assert.equal(native.data[0].url, origin + "/generated.png");
+    assert.equal(nativeImageBody.model, "z-image-turbo");
+    assert.equal(nativeImageBody.input.messages[0].content[0].text, "x");
+    assert.equal(nativeImageBody.parameters.size, "1024*1024");
+    assert.equal(
+      normalizeCustomModel("antmaas", { id: "another-image", kind: "image" }).kind,
+      "image",
+    );
+  } finally {
+    await app?.close();
+    mock.closeAllConnections();
+    await new Promise((resolve) => mock.close(resolve));
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("custom provider: configurable protocol, base URL and custom video/image models", async () => {
+  const dir = await temp();
+  const files = await fixture(dir);
+  const imageBytes = await fs.readFile(files.image);
+  const videoBytes = await fs.readFile(files.video);
+  const seen = [];
+  let origin = "";
+  const sendJson = (res, data) => {
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify(data));
+  };
+  const mock = http.createServer(async (req, res) => {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    const url = req.url || "";
+    let body = null;
+    if (raw) {
+      try {
+        body = JSON.parse(raw);
+      } catch {}
+    }
+    seen.push({
+      method: req.method,
+      url,
+      auth: req.headers.authorization || "",
+      dashscopeAsync: req.headers["x-dashscope-async"] || "",
+      body,
+    });
+
+    // OpenAI 兼容协议
+    if (req.method === "POST" && url === "/v1/videos") {
+      sendJson(res, { id: "custom-video-1", status: "queued" });
+    } else if (req.method === "GET" && url === "/v1/videos/custom-video-1") {
+      sendJson(res, { status: "completed" });
+    } else if (
+      req.method === "GET" &&
+      url === "/v1/videos/custom-video-1/content"
+    ) {
+      res.setHeader("Content-Type", "video/mp4");
+      res.end(videoBytes);
+    } else if (req.method === "POST" && url === "/v1/images/generations") {
+      sendJson(res, { data: [{ b64_json: imageBytes.toString("base64") }] });
+    }
+    // DashScope 兼容协议：视频与多模态图片
+    else if (
+      req.method === "POST" &&
+      url === "/api/v1/services/aigc/video-generation/video-synthesis"
+    ) {
+      sendJson(res, { output: { task_id: "custom-dash-1" } });
+    } else if (req.method === "GET" && url === "/api/v1/tasks/custom-dash-1") {
+      sendJson(res, {
+        output: { task_status: "SUCCEEDED", video_url: origin + "/dash-result.mp4" },
+      });
+    } else if (
+      req.method === "POST" &&
+      url === "/api/v1/services/aigc/multimodal-generation/generation"
+    ) {
+      sendJson(res, {
+        output: {
+          choices: [
+            { message: { content: [{ image: origin + "/dash-result.png" }] } },
+          ],
+        },
+      });
+    } else if (req.method === "GET" && url === "/dash-result.mp4") {
+      res.setHeader("Content-Type", "video/mp4");
+      res.end(videoBytes);
+    } else if (req.method === "GET" && url === "/dash-result.png") {
+      res.setHeader("Content-Type", "image/png");
+      res.end(imageBytes);
+    } else {
+      res.writeHead(404);
+      res.end("{}");
+    }
+  });
+  await new Promise((resolve) => mock.listen(0, "127.0.0.1", resolve));
+  origin = `http://127.0.0.1:${mock.address().port}`;
+  let app;
+  try {
+    app = await startServer(dir, { CINE_TEST_ALLOW_PRIVATE: "1" });
+    let settings = await (await app.request("/api/settings")).json();
+    let custom = settings.providers.find((p) => p.id === "custom");
+    assert.ok(custom, "custom provider must be listed");
+    assert.equal(custom.custom, true);
+    assert.equal(custom.protocol, "openai");
+    assert.deepEqual(custom.supportedModes, ["text", "keyframe"]);
+    assert.deepEqual(custom.imageModels, []);
+
+    // 选「自定义配置」：填 Base URL / API Key 并选定 OpenAI 兼容协议
+    let r = await app.request("/api/settings", {
+      provider: "custom",
+      protocol: "openai",
+      baseUrl: origin + "/v1",
+      apiKey: "dummy-custom",
+    });
+    assert.equal(r.status, 200);
+    settings = await (await app.request("/api/settings")).json();
+    assert.equal(settings.provider, "custom");
+    custom = settings.providers.find((p) => p.id === "custom");
+    assert.equal(custom.configured, true);
+
+    const customVideo = {
+      provider: "custom",
+      id: "custom-video",
+      label: "Custom Video",
+      kind: "video",
+      modes: ["text"],
+      sizes: ["720P"],
+      seconds: ["8"],
+      aspectRatios: ["16:9"],
+      maxImages: 0,
+      maxAudios: 0,
+      maxVideos: 0,
+      supportsSeed: false,
+      requiresFirstFrame: false,
+    };
+    r = await app.request("/api/settings/custom-models", customVideo);
+    assert.equal(r.status, 200);
+    r = await app.request("/api/settings/custom-models", {
+      provider: "custom",
+      id: "custom-ref",
+      kind: "video",
+      modes: ["reference"],
+      sizes: ["720P"],
+      seconds: ["5"],
+      aspectRatios: ["16:9"],
+      maxImages: 1,
+    });
+    // OpenAI 兼容协议不支持 reference，自定义模型也不能声明
+    assert.equal(r.status, 400);
+    assert.match((await r.json()).error, /不支持/);
+
+    r = await app.request("/api/settings", {
+      provider: "custom",
+      model: "custom-video",
+    });
+    assert.equal(r.status, 200);
+    r = await app.request("/api/settings/custom-models", {
+      provider: "custom",
+      id: "custom-image",
+      label: "Custom Image",
+      kind: "image",
+    });
+    assert.equal(r.status, 200);
+    r = await app.request("/api/settings", {
+      provider: "custom",
+      imageModel: "custom-image",
+    });
+    assert.equal(r.status, 200);
+
+    let models = await (await app.request("/api/models")).json();
+    assert.equal(models.provider, "custom");
+    assert.ok(models.models.includes("custom-video"));
+    assert.deepEqual(models.imageModels, ["custom-image"]);
+    assert.equal(models.imageModel, "custom-image");
+
+    // OpenAI 兼容图片：走 /images/generations，原样携带自定义模型与 Key
+    r = await app.request("/api/images", {
+      provider: "custom",
+      model: "custom-image",
+      prompt: "a poster",
+      size: "1024x1024",
+    });
+    assert.equal(r.status, 202);
+    const openaiImageJob = await r.json();
+    await eventually(async () => {
+      const j = await (
+        await app.request("/api/jobs/" + openaiImageJob.jobId)
+      ).json();
+      return j.status === "ready" && j;
+    }, 20000);
+    const openaiImageReq = seen.findLast(
+      (s) => s.method === "POST" && s.url === "/v1/images/generations",
+    );
+    assert.ok(openaiImageReq);
+    assert.equal(openaiImageReq.auth, "Bearer dummy-custom");
+    assert.equal(openaiImageReq.body.model, "custom-image");
+    assert.equal(openaiImageReq.body.prompt, "a poster");
+    assert.equal(openaiImageReq.body.size, "1024x1024");
+
+    r = await app.request("/api/images", {
+      provider: "custom",
+      model: "custom-image",
+      prompt: "x",
+      images: ["https://example.com/a.png"],
+    });
+    assert.equal(r.status, 400);
+    assert.match((await r.json()).error, /参考图/);
+
+    // OpenAI 兼容视频：Sora 风格 /videos，成片下载须带自定义配置的 Key
+    r = await app.request("/api/videos", {
+      provider: "custom",
+      model: "custom-video",
+      prompt: "a cat",
+      seconds: "8",
+      size: "720P",
+      aspect_ratio: "16:9",
+      mode: "text",
+    });
+    assert.equal(r.status, 202);
+    const openaiVideoJob = await r.json();
+    const openaiReady = await eventually(async () => {
+      const j = await (
+        await app.request("/api/jobs/" + openaiVideoJob.jobId)
+      ).json();
+      return j.status === "ready" && j;
+    }, 20000);
+    assert.ok(openaiReady.result.localUrl.startsWith("/videos/"));
+    const openaiVideoReq = seen.findLast(
+      (s) => s.method === "POST" && s.url === "/v1/videos",
+    );
+    assert.equal(openaiVideoReq.body.model, "custom-video");
+    assert.equal(openaiVideoReq.body.prompt, "a cat");
+    assert.equal(openaiVideoReq.body.size, "1280x720");
+    assert.equal(openaiVideoReq.body.seconds, "8");
+    const contentReq = seen.find(
+      (s) =>
+        s.method === "GET" && s.url === "/v1/videos/custom-video-1/content",
+    );
+    assert.equal(contentReq.auth, "Bearer dummy-custom");
+
+    // 改成 DashScope 兼容协议：可声明 reference，适配器随之切换
+    r = await app.request("/api/settings", {
+      provider: "custom",
+      protocol: "dashscope",
+      baseUrl: origin + "/api/v1",
+    });
+    assert.equal(r.status, 200);
+    settings = await (await app.request("/api/settings")).json();
+    custom = settings.providers.find((p) => p.id === "custom");
+    assert.equal(custom.protocol, "dashscope");
+    assert.deepEqual(custom.supportedModes, ["text", "keyframe", "reference"]);
+
+    r = await app.request("/api/settings/custom-models", {
+      provider: "custom",
+      id: "custom-ref",
+      kind: "video",
+      modes: ["reference"],
+      sizes: ["720P"],
+      seconds: ["5"],
+      aspectRatios: ["16:9"],
+      maxImages: 1,
+    });
+    assert.equal(r.status, 200);
+
+    // DashScope 视频：同一份自定义模型配置改走 DashScope 视频协议
+    r = await app.request("/api/videos", {
+      provider: "custom",
+      model: "custom-video",
+      prompt: "dash cat",
+      seconds: "8",
+      size: "720P",
+      aspect_ratio: "16:9",
+      mode: "text",
+    });
+    assert.equal(r.status, 202);
+    const dashVideoJob = await r.json();
+    await eventually(async () => {
+      const j = await (
+        await app.request("/api/jobs/" + dashVideoJob.jobId)
+      ).json();
+      return j.status === "ready" && j;
+    }, 20000);
+    const dashVideoReq = seen.findLast(
+      (s) =>
+        s.method === "POST" &&
+        s.url === "/api/v1/services/aigc/video-generation/video-synthesis",
+    );
+    assert.equal(dashVideoReq.dashscopeAsync, "enable");
+    assert.equal(dashVideoReq.auth, "Bearer dummy-custom");
+    assert.equal(dashVideoReq.body.model, "custom-video");
+    assert.equal(dashVideoReq.body.input.prompt, "dash cat");
+    assert.equal(dashVideoReq.body.parameters.resolution, "720P");
+    assert.equal(dashVideoReq.body.parameters.duration, 8);
+
+    // DashScope 多模态图片：同一个自定义图片模型按协议切换接口
+    r = await app.request("/api/images", {
+      provider: "custom",
+      model: "custom-image",
+      prompt: "dash poster",
+      size: "1024x1024",
+    });
+    assert.equal(r.status, 202);
+    const dashImageJob = await r.json();
+    await eventually(async () => {
+      const j = await (
+        await app.request("/api/jobs/" + dashImageJob.jobId)
+      ).json();
+      return j.status === "ready" && j;
+    }, 20000);
+    const dashImageReq = seen.findLast(
+      (s) =>
+        s.method === "POST" &&
+        s.url === "/api/v1/services/aigc/multimodal-generation/generation",
+    );
+    assert.equal(dashImageReq.body.model, "custom-image");
+    assert.equal(dashImageReq.body.input.messages[0].content[0].text, "dash poster");
+    assert.equal(dashImageReq.body.parameters.size, "1024*1024");
+
+    // 改回 OpenAI 协议前，必须先处理只声明了 reference 模式的模型
+    r = await app.request("/api/settings", {
+      provider: "custom",
+      protocol: "openai",
+    });
+    assert.equal(r.status, 400);
+    assert.match((await r.json()).error, /不支持/);
+  } finally {
+    await app?.close();
+    mock.closeAllConnections();
+    await new Promise((resolve) => mock.close(resolve));
+    await fs.rm(dir, { recursive: true, force: true });
   }
 });

@@ -22,6 +22,7 @@ import {
   imageModelsFor,
   customModelsFor,
   normalizeCustomModel,
+  supportedModesFor,
 } from "./server/providers.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -533,8 +534,11 @@ app.get("/api/settings", (_req, res) => {
       capabilities,
       customModels: customModelsFor(cfg, pid),
       builtinModels: Object.keys(meta.models),
-      supportedModes: meta.supportedModes || ["text"],
+      supportedModes: supportedModesFor(pid, cfg),
       imageModels,
+      custom: !!meta.custom,
+      protocol: settings.protocol || "",
+      defaultProtocol: meta.defaultProtocol || "",
     };
   });
   const active = providers.find((p) => p.id === id) || providers[0];
@@ -571,6 +575,16 @@ app.post("/api/settings", async (req, res, next) => {
       if (secret) profile.secretKey = secret;
       else delete profile.secretKey;
     }
+    if (meta.custom && typeof req.body.protocol === "string") {
+      const protocol = req.body.protocol.trim();
+      if (!protocol) delete profile.protocol;
+      else if (!(meta.protocols || []).includes(protocol))
+        throw Object.assign(
+          new Error(`自定义配置不支持接口协议「${protocol}」`),
+          { status: 400 },
+        );
+      else profile.protocol = protocol;
+    }
     if (typeof req.body.baseUrl === "string" && req.body.baseUrl.trim()) {
       const url = req.body.baseUrl.trim();
       if (
@@ -590,8 +604,28 @@ app.post("/api/settings", async (req, res, next) => {
         });
       profile.baseUrl = url.replace(/\/+$/, "");
     }
+    if (meta.custom && !providerSettings(cfg, id).baseUrl)
+      throw Object.assign(new Error("自定义配置需要填写 Base URL"), {
+        status: 400,
+      });
     const availableModels = capabilitiesFor(id, cfg);
     const availableImageModels = imageModelsFor(id, cfg);
+    if (meta.custom) {
+      const supported = supportedModesFor(id, cfg);
+      const incompatible = customModelsFor(cfg, id).find(
+        (m) =>
+          m.kind !== "image" &&
+          Array.isArray(m.modes) &&
+          m.modes.some((mode) => !supported.includes(mode)),
+      );
+      if (incompatible)
+        throw Object.assign(
+          new Error(
+            `当前接口协议不支持模型「${incompatible.id}」已声明的生成模式（支持：${supported.join(" / ")}），请先调整该模型`,
+          ),
+          { status: 400 },
+        );
+    }
     if (typeof req.body.model === "string") {
       const m = req.body.model.trim();
       if (!m) delete profile.model; // 留空恢复默认模型
@@ -670,7 +704,7 @@ app.post("/api/settings/custom-models", async (req, res, next) => {
         kind: "video",
       };
     }
-    const model = normalizeCustomModel(providerId, input);
+    const model = normalizeCustomModel(providerId, input, cfg);
     if (body.use && model.kind === "image")
       throw Object.assign(new Error("图片模型不能设为默认视频模型"), {
         status: 400,

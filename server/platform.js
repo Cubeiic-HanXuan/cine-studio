@@ -333,6 +333,7 @@ export function installPlatform(
         model: settings.imageModel,
         provider: providerId,
         imageModels: imageModelsFor(providerId, getConfig()),
+        protocol: settings.protocol,
       });
       const job = jobs.create("image", payload, {
         idempotencyKey:

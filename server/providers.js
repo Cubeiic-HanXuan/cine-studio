@@ -452,7 +452,7 @@ export const PROVIDERS = {
     docs: "https://maas.antdigital.com/models",
     verified: false,
     note:
-      "使用蚂蚁数科 MaaS 的 API Key。视频接口为 DashScope 兼容协议（Base URL 填到 /api/v1 为止），预置 HappyWan / HappyHorse / Wan 等模型；其它模型可在「自定义模型」中添加。",
+      "使用蚂蚁数科 MaaS 的 API Key。视频接口为 DashScope 兼容协议（Base URL 填到 /api/v1 为止），预置 HappyWan / HappyHorse / Wan 等模型；图片模型使用平台的 OpenAI 兼容图片接口（自动改用 /v1），预置 qwen-image / wan-image / MiniMax 等模型。其它模型可在「自定义模型」中添加。",
     models: {
       happywan: {
         label: "HappyWan",
@@ -559,6 +559,41 @@ export const PROVIDERS = {
         priceCents: null,
       },
     },
+    imageModels: [
+      "qwen-image-3.0-pro",
+      "qwen-image-3.0",
+      "qwen-image-2.0-pro",
+      "qwen-image-2.0",
+      "qwen-image-max",
+      "qwen-image-plus",
+      "wan2.7-image",
+      "wan2.6-t2i",
+      "minimax-h3-image",
+      "minimax-h3-image-highspeed",
+      "ming-image-0.1-design",
+      "ming-image-0.1-design-layer",
+      "z-image-turbo",
+    ],
+    defaultImageModel: "qwen-image-2.0",
+  },
+
+  // 自定义厂商：协议复用内置适配器，Base URL / API Key / 模型由用户自己提供。
+  custom: {
+    id: "custom",
+    label: "自定义配置",
+    short: "自定义",
+    defaultBaseUrl: "",
+    defaultModel: "",
+    defaultImageModel: "",
+    auth: "bearer",
+    docs: "",
+    verified: false,
+    custom: true,
+    defaultProtocol: "openai",
+    protocols: ["openai", "dashscope"],
+    note:
+      "连接兼容 OpenAI（Sora / gpt-image 风格）或 DashScope（通义万相 / 蚂蚁数科同款）的平台。选择接口协议并填写 Base URL、API Key，再到下方「自定义模型」里添加模型 ID 并声明能力。",
+    models: {},
     imageModels: [],
   },
 };
@@ -606,7 +641,8 @@ export function imageModelsFor(providerId = "agnes", cfg = null) {
 // 解析某个厂商的最终配置：环境变量 > providers[id] > 旧版顶层字段 > 默认值
 export function providerSettings(cfg = {}, id = "agnes") {
   const meta = PROVIDERS[id];
-  if (!meta) return { apiKey: "", baseUrl: "", model: "", secretKey: "", imageModel: "" };
+  if (!meta)
+    return { apiKey: "", baseUrl: "", model: "", secretKey: "", imageModel: "", protocol: "" };
   const stored = cfg.providers?.[id] || {};
   const legacy = id === "agnes" ? cfg : {};
   const envKey = process.env[id.toUpperCase() + "_API_KEY"];
@@ -614,6 +650,7 @@ export function providerSettings(cfg = {}, id = "agnes") {
   const envModel = process.env[id.toUpperCase() + "_MODEL"];
   const envImageModel = process.env[id.toUpperCase() + "_IMAGE_MODEL"];
   const envSecret = process.env[id.toUpperCase() + "_SECRET_KEY"];
+  const envProtocol = meta.custom ? process.env[id.toUpperCase() + "_PROTOCOL"] : "";
   // 百炼常用 DASHSCOPE_* 变量；同时保留通用的 WAN_* 变量
   const aliasKey = id === "wan" ? process.env.DASHSCOPE_API_KEY : "";
   const aliasBase = id === "wan" ? process.env.DASHSCOPE_BASE_URL : "";
@@ -641,7 +678,27 @@ export function providerSettings(cfg = {}, id = "agnes") {
       legacy.imageModel ||
       meta.defaultImageModel ||
       "",
+    protocol: meta.custom
+      ? envProtocol || stored.protocol || meta.defaultProtocol || "openai"
+      : "",
   };
+}
+
+// 某些厂商（自定义配置）的实际协议记录在配置里：可声明的生成模式随协议变化，
+// 避免把 OpenAI 协议不支持的 reference 模式交给适配器后静默丢弃。
+export function supportedModesFor(providerId = "agnes", cfg = null) {
+  const meta = PROVIDERS[providerId];
+  if (!meta) return [];
+  if (meta.custom) {
+    const protocol =
+      providerSettings(cfg || {}, providerId).protocol ||
+      meta.defaultProtocol ||
+      "openai";
+    return protocol === "dashscope"
+      ? ["text", "keyframe", "reference"]
+      : ["text", "keyframe"];
+  }
+  return meta.supportedModes || ["text"];
 }
 
 export function activeProviderId(cfg = {}) {
@@ -664,7 +721,7 @@ function pickProvider(input, defaults) {
 const CUSTOM_MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,79}$/;
 const CUSTOM_MODEL_MODES = ["text", "keyframe", "reference"];
 
-export function normalizeCustomModel(providerId, input = {}) {
+export function normalizeCustomModel(providerId, input = {}, cfg = null) {
   const meta = PROVIDERS[providerId];
   if (!meta) throw invalid(`未知的厂商配置：${providerId}`);
   if (!input || typeof input !== "object" || Array.isArray(input))
@@ -675,7 +732,7 @@ export function normalizeCustomModel(providerId, input = {}) {
   const label = String(input.label || id).trim().slice(0, 60) || id;
 
   if (input.kind === "image") {
-    if (!(meta.imageModels || []).length)
+    if (!(meta.imageModels || []).length && !meta.custom)
       throw invalid(`${meta.label} 的适配器暂未接入图片生成，不能添加图片模型`);
     return { id, kind: "image", label };
   }
@@ -690,7 +747,7 @@ export function normalizeCustomModel(providerId, input = {}) {
   if (!modes.length) throw invalid("请至少选择一种生成模式");
   const badMode = modes.find((m) => !CUSTOM_MODEL_MODES.includes(m));
   if (badMode) throw invalid(`不支持的生成模式：${badMode}`);
-  const supportedModes = meta.supportedModes || CUSTOM_MODEL_MODES;
+  const supportedModes = supportedModesFor(providerId, cfg);
   const unsupportedMode = modes.find((m) => !supportedModes.includes(m));
   if (unsupportedMode)
     throw invalid(
@@ -873,7 +930,11 @@ export function validateImage(input, defaults = {}) {
     ? d.imageModels
     : meta.imageModels || [];
   if (!imageModels.length)
-    throw invalid(`${meta.label} 暂未接入图片生成，请切换到 Agnes 或 OpenAI`);
+    throw invalid(
+      meta.custom
+        ? "自定义配置尚未添加图片模型，请在设置 → 自定义模型里添加图片模型"
+        : `${meta.label} 暂未接入图片生成，请切换到 Agnes、OpenAI 或蚂蚁数科 MaaS`,
+    );
   const model = input.model || d.model || meta.defaultImageModel;
   if (!imageModels.includes(model))
     throw invalid(`${meta.label} 不支持图片模型「${model}」`);
@@ -889,6 +950,10 @@ export function validateImage(input, defaults = {}) {
     throw invalid("参考图最多 5 张");
   if (images.length && providerId === "openai")
     throw invalid("OpenAI 图片暂不支持参考图（图生图），请切换到 Agnes");
+  if (images.length && meta.custom && (d.protocol || "openai") !== "dashscope")
+    throw invalid(
+      "自定义配置的 OpenAI 兼容协议不支持参考图（图生图）；如需图生图请把接口协议改为 DashScope 兼容",
+    );
   return { provider: providerId, model, prompt, size, images };
 }
 
@@ -1730,6 +1795,35 @@ class DashScopeAdapter extends BaseAdapter {
       };
     return { status: "in_progress", progress: status === "RUNNING" ? 50 : 10 };
   }
+  // DashScope 多模态图像生成（同步）。部分厂商的图片模型只暴露该协议，
+  // 另一些模型同时提供 OpenAI 兼容的 /images/generations，由子类决定走哪条。
+  async createImage(payload) {
+    const cfg = this.config();
+    const content = [
+      ...(payload.images || []).map((url) => ({ image: url })),
+      { text: payload.prompt },
+    ];
+    const data = await this.call(
+      trimBase(cfg.baseUrl) + "/services/aigc/multimodal-generation/generation",
+      {
+        method: "POST",
+        headers: this.authHeaders(),
+        body: {
+          model: payload.model,
+          input: { messages: [{ role: "user", content }] },
+          parameters: {
+            size: String(payload.size || "1024x1024").replace("x", "*"),
+            n: 1,
+          },
+        },
+        timeout: 600000,
+      },
+    );
+    const items = data?.output?.choices?.[0]?.message?.content || [];
+    const url = items.find((item) => item && typeof item.image === "string")?.image;
+    if (!url) throw new Error(`${this.meta.label} 未返回图片结果`);
+    return { data: [{ url }] };
+  }
 }
 
 class WanAdapter extends DashScopeAdapter {
@@ -1741,6 +1835,59 @@ class WanAdapter extends DashScopeAdapter {
 class AntMaaSAdapter extends DashScopeAdapter {
   constructor(opts) {
     super({ ...opts, id: "antmaas" });
+  }
+  // 蚂蚁数科 MaaS 的图片模型多数提供 OpenAI 兼容的 /v1/images/generations；
+  // 视频接口的默认 Base URL 以 /api/v1 结尾，图片接口需要换成 /v1。
+  imageBase(baseUrl) {
+    const base = trimBase(baseUrl || this.config().baseUrl);
+    return /\/api\/v1$/.test(base) ? base.slice(0, -"/api/v1".length) + "/v1" : base;
+  }
+  async createImage(payload) {
+    // z-image-turbo 在模型目录里只声明了 DashScope 多模态协议。
+    if (payload.model === "z-image-turbo") return super.createImage(payload);
+    const cfg = this.config();
+    const body = {
+      model: payload.model,
+      prompt: payload.prompt,
+      size: payload.size || "1024x1024",
+      n: 1,
+      response_format: "url",
+    };
+    if (payload.images?.length)
+      body.image = payload.images.length === 1 ? payload.images[0] : payload.images;
+    const data = await this.call(this.imageBase(cfg.baseUrl) + "/images/generations", {
+      method: "POST",
+      headers: this.authHeaders(),
+      body,
+      timeout: 600000,
+    });
+    if (Array.isArray(data?.data) && data.data.length) return data;
+    // 个别模型/网关可能直接回 DashScope 多模态结构，同样归一成 data[].url。
+    const items = data?.output?.choices?.[0]?.message?.content || [];
+    const url = items.find((item) => item && typeof item.image === "string")?.image;
+    if (url) return { data: [{ url }] };
+    throw new Error(`${this.meta.label} 未返回图片结果`);
+  }
+}
+
+// 自定义配置：按配置里选定的协议复用 OpenAI / DashScope 适配器，
+// 但读写的是 custom 厂商自己的 Base URL / API Key / 模型配置。
+class CustomOpenAIAdapter extends OpenAIAdapter {
+  constructor(opts) {
+    super(opts);
+    this.id = "custom";
+    this.meta = PROVIDERS.custom;
+  }
+  outputHeaders(job) {
+    if (job?.provider !== "custom") return {};
+    const key = providerSettings(this.getConfig(), "custom").apiKey;
+    return key ? { Authorization: `Bearer ${key}` } : {};
+  }
+}
+
+class CustomDashScopeAdapter extends DashScopeAdapter {
+  constructor(opts) {
+    super({ ...opts, id: "custom" });
   }
 }
 
@@ -1763,12 +1910,26 @@ export class ProviderRegistry {
     this.getConfig = getConfig;
     this.media = media;
     this.allowPrivate = allowPrivate;
+    this.options = { getConfig, media, allowPrivate };
     this.instances = {};
-    for (const id of PROVIDER_IDS)
-      this.instances[id] = new ADAPTERS[id]({ getConfig, media, allowPrivate });
+    for (const id of PROVIDER_IDS) {
+      // custom 没有固定协议：adapter() 会按配置里的 protocol 选择下面两个实例。
+      if (id === "custom") continue;
+      this.instances[id] = new ADAPTERS[id](this.options);
+    }
+    this.customAdapters = {
+      openai: new CustomOpenAIAdapter(this.options),
+      dashscope: new CustomDashScopeAdapter(this.options),
+    };
   }
   adapter(providerId) {
-    const adapter = this.instances[providerId || "agnes"];
+    const id = providerId || "agnes";
+    if (id === "custom") {
+      const protocol =
+        providerSettings(this.getConfig(), "custom").protocol || "openai";
+      return this.customAdapters[protocol === "dashscope" ? "dashscope" : "openai"];
+    }
+    const adapter = this.instances[id];
     if (!adapter)
       throw Object.assign(new Error(`未知的厂商配置：${providerId}`), { status: 400 });
     return adapter;
